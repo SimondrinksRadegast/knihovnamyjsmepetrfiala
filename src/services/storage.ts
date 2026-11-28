@@ -26,7 +26,7 @@ export function loadBooks(): Book[] {
       return INITIAL_BOOKS;
     }
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length > 0) {
+    if (Array.isArray(parsed)) {
       return parsed;
     }
     return INITIAL_BOOKS;
@@ -42,25 +42,11 @@ export function loadBooks(): Book[] {
 export function saveBooks(books: Book[]): void {
   if (typeof window === 'undefined') return;
 
-  try {
-    window.localStorage.setItem(STORAGE_KEYS.BOOKS, JSON.stringify(books));
-  } catch (error) {
-    console.error('Failed to save books to localStorage:', error);
-  }
+  window.localStorage.setItem(STORAGE_KEYS.BOOKS, JSON.stringify(books));
 }
 
-/**
- * Resets books in localStorage to default INITIAL_BOOKS and returns them.
- */
-export function resetBooks(): Book[] {
-  if (typeof window !== 'undefined') {
-    try {
-      window.localStorage.removeItem(STORAGE_KEYS.BOOKS);
-    } catch (error) {
-      console.warn('Failed to remove books from localStorage:', error);
-    }
-  }
-  return INITIAL_BOOKS;
+export function isBookStorageEvent(event: StorageEvent): boolean {
+  return event.storageArea === window.localStorage && (event.key === STORAGE_KEYS.BOOKS || event.key === null);
 }
 
 /**

@@ -5,7 +5,11 @@
  * or Tesseract.js fallback.
  */
 
-import { createWorker } from 'tesseract.js';
+import { createWorker, type Worker } from 'tesseract.js';
+import workerPath from 'tesseract.js/dist/worker.min.js?url';
+import corePath from 'tesseract.js-core/tesseract-core-lstm.wasm.js?url';
+import modelPath from '@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz?url';
+import { normalizeIsbn, isValidIsbn } from './isbn';
 
 export interface IsbnRecognitionResult {
   rawText: string;
@@ -16,205 +20,49 @@ export interface IsbnRecognitionResult {
   confidence?: number;
 }
 
-/**
- * Validates ISBN-10 checksum (mod 11 algorithm).
- */
-export function isValidIsbn10(isbnStr: string): boolean {
-  const clean = isbnStr.replace(/[^0-9Xx]/g, '');
-  if (clean.length !== 10) return false;
-
-  let sum = 0;
-  for (let i = 0; i < 9; i++) {
-    sum += (10 - i) * parseInt(clean[i], 10);
-  }
-  const lastChar = clean[9].toUpperCase();
-  const checkDigit = lastChar === 'X' ? 10 : parseInt(lastChar, 10);
-  sum += checkDigit;
-
-  return sum % 11 === 0;
-}
-
-/**
- * Validates ISBN-13 checksum (EAN-13 mod 10 algorithm with alternating weights 1 and 3).
- */
-export function isValidIsbn13(isbnStr: string): boolean {
-  const clean = isbnStr.replace(/[^0-9]/g, '');
-  if (clean.length !== 13) return false;
-
-  let sum = 0;
-  for (let i = 0; i < 12; i++) {
-    const digit = parseInt(clean[i], 10);
-    sum += i % 2 === 0 ? digit : digit * 3;
-  }
-  const checkDigit = (10 - (sum % 10)) % 10;
-  return checkDigit === parseInt(clean[12], 10);
-}
-
-/**
- * Formats clean ISBN digits into a standard human-readable format.
- */
-export function formatIsbn(cleanDigits: string): string {
-  const clean = cleanDigits.replace(/[^0-9Xx]/g, '');
-  if (clean.length === 13) {
-    // E.g. 978-80-7390-348-1 or 978-80-XXXX-XXX-X
-    return `${clean.slice(0, 3)}-${clean.slice(3, 5)}-${clean.slice(5, 9)}-${clean.slice(9, 12)}-${clean.slice(12)}`;
-  }
-  if (clean.length === 10) {
-    // E.g. 80-207-1830-5
-    return `${clean.slice(0, 2)}-${clean.slice(2, 5)}-${clean.slice(5, 9)}-${clean.slice(9)}`;
-  }
-  return clean;
-}
-
-/**
- * Normalizes text to handle common OCR substitutions in ISBNs:
- * e.g. uppercase 'O' -> '0', 'l'/'I' -> '1', 'B' -> '8' if between digits, etc.
- */
-export function normalizeOcrText(raw: string): string {
-  return raw
-    .replace(/[—–]/g, '-')
-    .replace(/(\d)[oO](\d)/g, '$10$2')
-    .replace(/(\d)[lI](\d)/g, '$11$2');
-}
-
-/**
- * Extracts and validates ISBN from arbitrary unstructured text.
- * Finds occurrences like:
- * - "ISBN 978-80-7390-348-1"
- * - "ISBN: 978 80 207 1830 2"
- * - "ISBN-13: 9788073903481"
- * - "ISBN 80-207-1830-5"
- * - raw numbers with valid ISBN checksum or 10/13 digits
- */
 export function extractIsbnFromText(text: string): IsbnRecognitionResult {
-  if (!text) {
-    return {
-      rawText: '',
-      detectedIsbn: null,
-      isbnType: null,
-      isValidChecksum: false,
-      formattedIsbn: null,
-    };
-  }
-
-  const cleanText = normalizeOcrText(text);
-
-  // 1. First, search for explicit ISBN markers in the text (e.g. "ISBN", "ISBN-13", "ISBN 10")
-  const explicitRegex = /(?:ISBN(?:-?1[03])?[:\s\t]*)\s*([0-9Xx\s-]{10,25})/gi;
-  let match: RegExpExecArray | null;
-
-  while ((match = explicitRegex.exec(cleanText)) !== null) {
-    const rawCandidate = match[1];
-    const candidateDigits = rawCandidate.replace(/[^0-9Xx]/g, '');
-
-    // Check if 13 digits
-    if (candidateDigits.length >= 13) {
-      const isbn13Candidate = candidateDigits.slice(0, 13);
-      const valid = isValidIsbn13(isbn13Candidate);
-      return {
-        rawText: text,
-        detectedIsbn: isbn13Candidate,
-        isbnType: 'ISBN-13',
-        isValidChecksum: valid,
-        formattedIsbn: formatIsbn(isbn13Candidate),
-      };
-    }
-
-    // Check if 10 digits
-    if (candidateDigits.length >= 10) {
-      const isbn10Candidate = candidateDigits.slice(0, 10);
-      const valid = isValidIsbn10(isbn10Candidate);
-      return {
-        rawText: text,
-        detectedIsbn: isbn10Candidate,
-        isbnType: 'ISBN-10',
-        isValidChecksum: valid,
-        formattedIsbn: formatIsbn(isbn10Candidate),
-      };
-    }
-  }
-
-  // 2. Scan all sequences of numbers, dashes and spaces
-  // Find potential 13-digit sequences (978... or 979...) with valid checksum first
-  const isbn13Anywhere = /(?:97[89][\s-]?)?(?:[0-9][\s-]?){9,12}[0-9]/g;
-  const potential13Matches = cleanText.match(isbn13Anywhere) || [];
-  for (const m of potential13Matches) {
-    const digits = m.replace(/[^0-9]/g, '');
-    if (digits.length === 13 && (digits.startsWith('978') || digits.startsWith('979'))) {
-      if (isValidIsbn13(digits)) {
-        return {
-          rawText: text,
-          detectedIsbn: digits,
-          isbnType: 'ISBN-13',
-          isValidChecksum: true,
-          formattedIsbn: formatIsbn(digits),
-        };
-      }
-    }
-  }
-
-  // 3. Find potential 10-digit sequences with valid checksum
-  const potential10Regex = /\b[0-9][0-9Xx\s-]{8,15}[0-9Xx]\b/g;
-  const potential10Matches = cleanText.match(potential10Regex) || [];
-  for (const m of potential10Matches) {
-    const digits = m.replace(/[^0-9Xx]/g, '');
-    if (digits.length === 10) {
-      if (isValidIsbn10(digits)) {
-        return {
-          rawText: text,
-          detectedIsbn: digits,
-          isbnType: 'ISBN-10',
-          isValidChecksum: true,
-          formattedIsbn: formatIsbn(digits),
-        };
-      }
-    }
-  }
-
-  // 4. If any 13-digit sequence starting with 978 or 979 exists (even if checksum failed due to 1 digit OCR noise)
-  for (const m of potential13Matches) {
-    const digits = m.replace(/[^0-9]/g, '');
-    if (digits.length === 13 && (digits.startsWith('978') || digits.startsWith('979'))) {
-      return {
-        rawText: text,
-        detectedIsbn: digits,
-        isbnType: 'ISBN-13',
-        isValidChecksum: false,
-        formattedIsbn: formatIsbn(digits),
-      };
-    }
-  }
-
-  return {
-    rawText: text,
-    detectedIsbn: null,
-    isbnType: null,
-    isValidChecksum: false,
-    formattedIsbn: null,
+  const empty: IsbnRecognitionResult = {
+    rawText: text, detectedIsbn: null, isbnType: null, isValidChecksum: false, formattedIsbn: null,
   };
+  const normalized = text.replace(/[‐‑‒–—−]/g, '-')
+    .replace(/(\d)[oO](?=\d)/g, (_, digit) => digit + '0')
+    .replace(/(\d)[lI](?=\d)/g, (_, digit) => digit + '1')
+    .replace(/-\s*\n\s*(?=[\dXx])/g, '-')
+    .replace(/\bISBN(?:\s*-\s*1[03])?\s*:?\s*/gi, '\n');
+  // Keep complete runs of digits. Cutting a prefix off a longer number can create a false ISBN.
+  const candidates = normalized.match(/\b\d(?:[ \t-]*\d)*(?:[ \t-]*[Xx])?\b/g) || [];
+  let uncertain = empty;
+  for (const candidate of candidates) {
+    const isbn = normalizeIsbn(candidate);
+    if (!/^97[89]\d{10}$|^\d{9}[\dX]$/.test(isbn)) continue;
+    const result: IsbnRecognitionResult = {
+      rawText: text, detectedIsbn: isbn, isbnType: isbn.length === 13 ? 'ISBN-13' : 'ISBN-10',
+      formattedIsbn: candidate.trim().toUpperCase(), isValidChecksum: isValidIsbn(isbn),
+    };
+    if (result.isValidChecksum) return result;
+    if (!uncertain.detectedIsbn) uncertain = result;
+  }
+  return uncertain;
 }
 
-let cachedWorker: any = null;
+let workerPromise: Promise<Worker> | undefined;
 
-/**
- * Gets or initializes a singleton Tesseract worker configured for digits, dashes and uppercase letters.
- */
-async function getTesseractWorker() {
-  if (cachedWorker) {
-    return cachedWorker;
-  }
-
-  const worker = await createWorker('eng', 1, {
-    logger: () => {},
+async function initializeWorker() {
+  const langPath = new URL('.', new URL(modelPath, window.location.href)).href;
+  const worker = await new Promise<Worker>((resolve, reject) => {
+    createWorker('eng', 1, { workerPath, corePath, langPath, workerBlobURL: false, errorHandler: reject })
+      .then(resolve, reject);
   });
-
-  // Whitelist characters to speed up recognition and drastically increase accuracy for ISBN lines
-  await worker.setParameters({
-    tessedit_char_whitelist: '0123456789- ISBNXx:\n',
-  });
-
-  cachedWorker = worker;
+  await worker.setParameters({ tessedit_char_whitelist: '0123456789- ISBNXx:' });
   return worker;
+}
+
+function getTesseractWorker() {
+  workerPromise ??= initializeWorker().catch(error => {
+    workerPromise = undefined;
+    throw error;
+  });
+  return workerPromise;
 }
 
 /**
@@ -303,9 +151,9 @@ export async function recognizeIsbnFromImage(
 
       const detectedBlocks = await textDetector.detect(targetElement);
       if (detectedBlocks && detectedBlocks.length > 0) {
-        recognizedText = detectedBlocks.map((b: any) => b.rawValue).join(' ');
+        recognizedText = detectedBlocks.map((b: any) => b.rawValue).join('\n');
         const result = extractIsbnFromText(recognizedText);
-        if (result.detectedIsbn) {
+        if (result.isValidChecksum) {
           return {
             ...result,
             confidence: 95,
@@ -322,7 +170,7 @@ export async function recognizeIsbnFromImage(
     const worker = await getTesseractWorker();
 
     let processedSource: any = imageSource;
-    if (imageSource instanceof HTMLImageElement || imageSource instanceof HTMLVideoElement || imageSource instanceof HTMLCanvasElement) {
+    if (imageSource instanceof HTMLImageElement || imageSource instanceof HTMLVideoElement) {
       processedSource = preprocessCanvasForOcr(imageSource, cropRect);
     }
 
@@ -330,7 +178,7 @@ export async function recognizeIsbnFromImage(
     recognizedText = data.text || '';
     confidence = data.confidence;
   } catch (err) {
-    console.warn('Tesseract OCR error:', err);
+    throw new Error('Nepodařilo se přečíst snímek.', { cause: err });
   }
 
   const extracted = extractIsbnFromText(recognizedText);

@@ -6,16 +6,18 @@ import { BookScanner } from './components/BookScanner';
 import { AdminPanel } from './components/AdminPanel';
 import { QRCodeGenerator } from './components/QRCodeGenerator';
 import { AuthModal } from './components/AuthModal';
-import { fetchNewestCoverFromKnihovny, getReliableCoverUrl } from './services/knihovnyCover';
 import {
   loadBooks,
   saveBooks,
-  resetBooks,
+  isBookStorageEvent,
   loadStoredUser,
   saveStoredUser,
   loadStoredRole,
   saveStoredRole,
 } from './services/storage';
+
+import { INITIAL_BOOKS } from './mockData';
+import { isValidIsbn } from './services/isbn';
 
 const CURRENT_YEAR = new Date().getFullYear();
 
@@ -29,10 +31,25 @@ export function App() {
   const [searchField, setSearchField] = useState<SearchField>('all');
   const [selectedBookForQR, setSelectedBookForQR] = useState<Book | null>(null);
 
-  // Persist books on every change
+  const [pendingIsbn, setPendingIsbn] = useState('');
   useEffect(() => {
-    saveBooks(books);
-  }, [books]);
+    const sync = (event: StorageEvent) => {
+      if (isBookStorageEvent(event)) setBooks(loadBooks());
+    };
+    window.addEventListener('storage', sync);
+    return () => window.removeEventListener('storage', sync);
+  }, []);
+
+  const persist = (next: Book[]) => {
+    try {
+      saveBooks(next);
+      setBooks(next);
+      return true;
+    } catch {
+      window.alert('Změny se nepodařilo uložit. Zkontrolujte volné místo a povolení úložiště v prohlížeči.');
+      return false;
+    }
+  };
 
   // Persist current user on change
   useEffect(() => {
@@ -47,6 +64,7 @@ export function App() {
   // Sync current user role if changed from quick toggle bar
   const handleSetRole = (role: UserRole) => {
     setUserRole(role);
+    if ((role === 'verejnost' && activeTab === 'sprava') || (role !== 'vedouci' && activeTab === 'qr-generator')) setActiveTab('katalog');
     if (currentUser) {
       setCurrentUser({
         ...currentUser,
@@ -61,57 +79,57 @@ export function App() {
   };
 
   const handleLogout = () => {
+    setActiveTab('katalog');
     setCurrentUser(null);
     setUserRole('verejnost');
   };
 
   const handleResetData = () => {
     if (window.confirm('Opravdu chcete obnovit výchozí vzorová data knihovny? Vaše změny budou přepsány.')) {
-      const defaultBooks = resetBooks();
-      setBooks(defaultBooks);
+      persist(INITIAL_BOOKS);
     }
   };
 
   // Database Mutations
-  const handleAddBook = async (newBookData: Omit<Book, 'id' | 'addedDate'>) => {
-    let coverImage = newBookData.coverImage;
-    if (!coverImage) {
-      try {
-        const fetchedCover = await fetchNewestCoverFromKnihovny({
-          title: newBookData.title,
-          author: newBookData.author,
-          isbn: newBookData.isbn,
-        });
-        if (fetchedCover) {
-          coverImage = fetchedCover;
-        }
-      } catch {
-        // proceed if cover fetch fails
-      }
+  const saveRecord = (book: Book, existingId?: string, copiedFromId?: string) => {
+    const current = loadBooks();
+    const existing = current.find(other => other.id === existingId);
+    const code = book.code.trim();
+    if (!book.title.trim() || !book.author.trim() || !code || code.includes(':')) {
+      window.alert('Vyplňte název, autora a interní kód bez dvojtečky.');
+      return false;
     }
+    if (existingId && !existing) {
+      window.alert('Tento záznam byl mezitím odstraněn.');
+      return false;
+    }
+    if (current.some(other => other.id !== existingId && other.code.trim().toLowerCase() === code.toLowerCase())) {
+      window.alert('Tento interní kód už má jiný exemplář.');
+      return false;
+    }
+    const source = current.find(other => other.id === copiedFromId);
+    // Older catalogue entries may carry an ISBN with a transcription error.
+    if (!book.hasNoIsbn && !isValidIsbn(book.isbn) && book.isbn !== existing?.isbn && book.isbn !== source?.isbn) {
+      window.alert('Zkontrolujte formát a kontrolní číslici ISBN nebo vyberte možnost Bez ISBN.');
+      return false;
+    }
+    const record = { ...book, code, title: book.title.trim(), author: book.author.trim() };
+    return persist(existingId ? current.map(other => other.id === existingId ? record : other) : [record, ...current]);
+  };
 
-    const newBook: Book = {
-      ...newBookData,
-      coverImage: coverImage || getReliableCoverUrl(newBookData),
-      id: 'b-' + Date.now(),
-      addedDate: new Date().toISOString().split('T')[0],
+  const handleAddBook = (data: Omit<Book, 'id' | 'addedDate'>, copiedFromId?: string) => {
+    const book: Book = {
+      ...data, id: crypto.randomUUID(), addedDate: new Date().toISOString().split('T')[0],
     };
-    setBooks((prev) => [newBook, ...prev]);
+    return saveRecord(book, undefined, copiedFromId) ? book : null;
   };
 
-  const handleEditBook = (updatedBook: Book) => {
-    setBooks((prev) => prev.map((b) => (b.id === updatedBook.id ? updatedBook : b)));
-  };
+  const handleEditBook = (book: Book) => saveRecord(book, book.id);
 
-  const handleDeleteBook = (bookId: string) => {
-    setBooks((prev) => prev.filter((b) => b.id !== bookId));
-  };
+  const handleDeleteBooks = (ids: string[]) => persist(loadBooks().filter(book => !ids.includes(book.id)));
 
-  const handleUpdateBookStatus = (bookId: string, newStatus: Book['status']) => {
-    setBooks((prev) =>
-      prev.map((b) => (b.id === bookId ? { ...b, status: newStatus } : b))
-    );
-  };
+  const handleUpdateBookStatus = (id: string, status: Book['status']) =>
+    persist(loadBooks().map(book => book.id === id ? { ...book, status } : book));
 
   const handleSelectBookForQR = (book: Book) => {
     setSelectedBookForQR(book);
@@ -123,7 +141,7 @@ export function App() {
       {/* Top Header & Navigation */}
       <Header
         activeTab={activeTab}
-        setActiveTab={setActiveTab}
+        setActiveTab={tab => { setPendingIsbn(''); setActiveTab(tab); }}
         userRole={userRole}
         setUserRole={handleSetRole}
         currentUser={currentUser}
@@ -147,7 +165,7 @@ export function App() {
             userRole={userRole}
             onEditBook={handleEditBook}
             onAddBook={handleAddBook}
-            onDeleteBook={handleDeleteBook}
+            onDeleteBook={id => handleDeleteBooks([id])}
             onSelectBookForQR={handleSelectBookForQR}
             onQuickToggleStatus={handleUpdateBookStatus}
           />
@@ -156,20 +174,22 @@ export function App() {
         {activeTab === 'rozpoznani' && (
           <BookScanner
             books={books}
-            onUpdateBookStatus={handleUpdateBookStatus}
-            onAddBook={handleAddBook}
+            onUpdateBookStatus={userRole !== 'verejnost' ? handleUpdateBookStatus : undefined}
+            onAddBook={userRole !== 'verejnost' ? handleAddBook : undefined}
+            onManualEntry={userRole !== 'verejnost' ? isbn => { setPendingIsbn(isbn); setActiveTab('sprava'); } : undefined}
           />
         )}
 
         {activeTab === 'sprava' && (userRole === 'vedouci' || userRole === 'zamestnanec') && (
           <AdminPanel
+            initialIsbn={pendingIsbn}
             books={books}
             userRole={userRole}
             onAddBook={handleAddBook}
             onEditBook={handleEditBook}
-            onDeleteBook={handleDeleteBook}
+            onDeleteBook={handleDeleteBooks}
             onSelectBookForQR={handleSelectBookForQR}
-            onResetData={handleResetData}
+            onResetData={userRole === 'vedouci' ? handleResetData : undefined}
           />
         )}
 

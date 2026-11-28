@@ -1,3 +1,5 @@
+import { normalizeIsbn } from './isbn';
+
 export interface KnihovnyCoverResult {
   url: string;
   year?: number;
@@ -10,7 +12,7 @@ export interface KnihovnyBookDetails {
   author: string;
   isbn: string;
   publisher: string;
-  year: number;
+  year?: number;
   category: string;
   description: string;
   coverImage?: string;
@@ -151,7 +153,7 @@ export async function fetchNewestCoverResultFromKnihovny(params: {
   author?: string;
   isbn?: string;
 }): Promise<KnihovnyCoverResult | null> {
-  const cleanIsbn = params.isbn ? params.isbn.replace(/[- ]/g, '').trim() : '';
+  const cleanIsbn = params.isbn && params.isbn.toLowerCase() !== 'bez isbn' ? normalizeIsbn(params.isbn) : '';
   const cleanTitle = params.title ? params.title.trim() : '';
   const cleanAuthor = params.author ? params.author.trim() : '';
 
@@ -617,7 +619,7 @@ export async function fetchBookDetailsFromKnihovny(params: {
   author?: string;
   isbn?: string;
 }): Promise<KnihovnyBookDetails | null> {
-  const cleanIsbn = params.isbn ? params.isbn.replace(/[- ]/g, '').trim() : '';
+  const cleanIsbn = params.isbn && params.isbn.toLowerCase() !== 'bez isbn' ? normalizeIsbn(params.isbn) : '';
   const cleanTitle = params.title ? params.title.trim() : '';
   const cleanAuthor = params.author ? params.author.trim() : '';
 
@@ -633,14 +635,14 @@ export async function fetchBookDetailsFromKnihovny(params: {
   if (cleanIsbn) {
     searchQueries.push(`https://www.knihovny.cz/api/v1/search?lookfor=${encodeURIComponent(cleanIsbn)}&type=ISN`);
   }
-  if (cleanTitle) {
+  if (!cleanIsbn && cleanTitle) {
     const term = cleanAuthor ? `${cleanTitle} ${cleanAuthor}` : cleanTitle;
     searchQueries.push(`https://www.knihovny.cz/api/v1/search?lookfor=${encodeURIComponent(term)}&type=AllFields`);
   }
 
   for (const url of searchQueries) {
     try {
-      const response = await fetch(url, { credentials: 'omit' });
+      const response = await fetch(url, { credentials: 'omit', signal: AbortSignal.timeout(8000) });
       if (response.ok) {
         const data = await response.json();
         if (data && Array.isArray(data.records) && data.records.length > 0) {
@@ -689,13 +691,13 @@ export async function fetchBookDetailsFromKnihovny(params: {
           let physicalDetails: string | undefined;
           if (rec.physicalDescriptions && Array.isArray(rec.physicalDescriptions) && rec.physicalDescriptions.length > 0) {
             physicalDetails = rec.physicalDescriptions.join(', ');
-            const pageMatch = physicalDetails.match(/(\d+)\s*(?:s\.|stran|p\.)/i);
+            const pageMatch = physicalDetails?.match(/(\d+)\s*(?:s\.|stran|p\.)/i);
             if (pageMatch) {
               pageCount = parseInt(pageMatch[1], 10);
             }
           }
 
-          let language = 'Čeština';
+          let language: string | undefined;
           if (rec.languages && Array.isArray(rec.languages) && rec.languages.length > 0) {
             language = rec.languages[0];
           }
@@ -715,7 +717,7 @@ export async function fetchBookDetailsFromKnihovny(params: {
             author: recAuthor,
             isbn: cleanIsbn || (rec.isbns && rec.isbns[0]) || params.isbn || '',
             publisher,
-            year: year || 2024,
+            year,
             category,
             description,
             pageCount,
@@ -758,66 +760,26 @@ export async function fetchBookDetailsFromKnihovny(params: {
   }
 
   // Match by Title
-  if (!matchedCurated && normTitle) {
+  if (!cleanIsbn && !matchedCurated && normTitle) {
     for (const [key, item] of Object.entries(KNIKOVNY_CURATED_DETAILS)) {
       const normKey = normalizeStr(key);
-      if (normTitle.includes(normKey) || normKey.includes(normTitle)) {
+      if (normTitle === normKey && (!cleanAuthor || normalizeStr(item.author || '') === normalizeStr(cleanAuthor))) {
         matchedCurated = item;
         break;
       }
     }
   }
 
-  // 3. Merge results
-  const title = extractedDetails.title || matchedCurated?.title || cleanTitle || 'Neznámý titul';
-  const author = extractedDetails.author || matchedCurated?.author || cleanAuthor || 'Neznámý autor';
-  const isbn = cleanIsbn || matchedCurated?.isbn || extractedDetails.isbn || params.isbn || '';
-  const publisher = extractedDetails.publisher || matchedCurated?.publisher || 'Městská knihovna';
-  const year = extractedDetails.year || matchedCurated?.year || 2024;
-  const category = extractedDetails.category || matchedCurated?.category || 'Literatura & Beletrie';
-  const description =
-    extractedDetails.description ||
-    matchedCurated?.description ||
-    `Knižní záznam díla "${title}" z národního fondu Knihovny.cz.`;
-  const pageCount = extractedDetails.pageCount || matchedCurated?.pageCount || 240;
-  const language = extractedDetails.language || matchedCurated?.language || 'Čeština';
-  const edition = extractedDetails.edition || matchedCurated?.edition || '1. vydání';
-  const physicalDetails = extractedDetails.physicalDetails || matchedCurated?.physicalDetails || 'Vázaná vazba, standardní formát';
-  const sourceUrl =
-    extractedDetails.sourceUrl ||
-    matchedCurated?.sourceUrl ||
-    `https://www.knihovny.cz/Search/Results?lookfor=${encodeURIComponent(isbn || title)}&type=AllFields`;
-  const notes =
-    matchedCurated?.notes ||
-    `Záznam z fondu Knihovny.cz (Národní knihovna ČR). Katalogizováno pro evidenci knihovního fondu.`;
-  const jacketAuthorInfo =
-    matchedCurated?.jacketAuthorInfo ||
-    `${author} – autor vyhledaného titulu "${title}" z centrálního katalogu Knihovny.cz.`;
-
-  // Fetch / get cover
-  let coverImage = extractedDetails.coverImage || matchedCurated?.coverImage;
-  if (!coverImage) {
-    const coverRes = await fetchNewestCoverResultFromKnihovny({ title, author, isbn });
-    coverImage = coverRes ? coverRes.url : getReliableCoverUrl({ title, author, isbn, year });
-  }
-
+  if (!foundInApi && !matchedCurated) return null;
+  const metadata = { ...matchedCurated, ...extractedDetails };
   return {
-    title,
-    author,
-    isbn: isbn || params.isbn || '',
-    publisher,
-    year,
-    category,
-    description,
-    coverImage,
-    pageCount,
-    language,
-    edition,
-    physicalDetails,
-    sourceUrl,
-    notes,
-    jacketAuthorInfo,
-    coverKeywords: [title.toLowerCase(), author.toLowerCase()].filter(Boolean),
-    sourceNote: foundInApi ? 'Knihovny.cz (Online záznam)' : 'Knihovny.cz (Národní bibliografický fond)',
+    ...metadata,
+    title: metadata.title || cleanTitle,
+    author: metadata.author || cleanAuthor,
+    isbn: cleanIsbn || metadata.isbn || '',
+    publisher: metadata.publisher || '',
+    category: metadata.category || '',
+    description: metadata.description || '',
+    sourceNote: foundInApi ? 'Načteno online z Knihovny.cz' : 'Místní bibliografický záznam',
   };
 }
