@@ -189,8 +189,8 @@ test('a delayed lookup cannot replace a newer ISBN', async ({ page }) => {
     const first = route.request().url().includes('9780306406157');
     if (first) await gate;
     await route.fulfill({ json: { records: [{
-      title: first ? 'Starý výsledek' : 'Správné vydání', publishDate: ['2005'],
-      authors: { primary: { 'Anna Malá': [] } },
+      title: first ? 'Starý výsledek' : 'Správné vydání', publicationDates: ['2005'],
+      primaryAuthors: ['Anna Malá'],
     }] } });
   });
   await scanner(page);
@@ -233,7 +233,7 @@ test('a reader can sign in from a missing book card and add the scanned book onc
   await page.getByTitle('Odhlásit se').click();
   await scanner(page);
   await page.route('https://www.knihovny.cz/api/**', route => route.fulfill({
-    json: { records: [{ title: example.title, authors: { primary: { [example.author]: [] } } }] },
+    json: { records: [{ title: example.title, primaryAuthors: [example.author] }] },
   }));
   await page.getByRole('button', { name: 'ISBN z textu (OCR)' }).click();
   await page.getByPlaceholder('Sem vložte nebo naskenujte text (např.').fill('ISBN ' + isbn);
@@ -251,11 +251,66 @@ test('a reader can sign in from a missing book card and add the scanned book onc
 
   const add = page.getByRole('button', { name: 'Přidat do databáze knihovny' });
   await add.click();
-  await page.getByRole('spinbutton', { name: 'Rok vydání' }).fill('1998');
-  await page.getByRole('button', { name: 'Uložit a Přidat do databáze' }).click();
   await expect(page.getByText('Již je v místní databázi')).toBeVisible();
   await expect(add).toHaveCount(0);
   await page.reload();
   await expect(page.getByRole('button', { name: 'Detail knihy' })).toHaveCount(1);
-  expect(await records(page)).toMatchObject([{ title: example.title, isbn: '9780306406157', year: 1998 }]);
+  const saved = await records(page);
+  expect(saved).toMatchObject([{ title: example.title, author: example.author, isbn: '9780306406157' }]);
+  expect(saved[0].year).toBeUndefined();
+  await selectFilter(page, 'do-1950');
+  await expect(page.getByRole('button', { name: 'Detail knihy' })).toHaveCount(0);
+});
+
+test('ISBN lookup requests and saves detailed fields from the catalogue record', async ({ page }) => {
+  await openLibrary(page);
+  await page.route('https://www.knihovny.cz/api/**', route => {
+    const query = new URL(route.request().url()).searchParams;
+    expect(query.get('lookfor')).toBe('9788000065120');
+    expect(query.get('type')).toBe('ISN');
+    const record = {
+      id: 'nkp.NKC01-003384075', title: 'Dášeňka, čili, Život štěněte',
+      primaryAuthors: ['Karel Čapek, 1890-1938'], publicationDates: ['2021'], publishers: ['Albatros,'],
+      edition: '10. vydání v Albatrosu', physicalDescriptions: ['51 stran, 34 nečíslovaných stran obrazových příloh'],
+      summary: ['Knížka o malém štěněti.'], generalNotes: ['Oprava označení vydání.'],
+      subjects: [['české příběhy']], isbns: ['978-80-00-06512-0'], languages: [],
+    };
+    // VuFind only returns the requested fields when field[] is supplied.
+    const fields = query.getAll('field[]');
+    const selected = Object.fromEntries(Object.entries(record).filter(([key]) => fields.includes(key)));
+    return route.fulfill({ json: { resultCount: 1, records: [selected] } });
+  });
+  await scanner(page);
+  await page.getByRole('button', { name: 'Ruční zápis ISBN', exact: true }).click();
+  await page.getByPlaceholder('Např. 978-80-00-06512-0 nebo').fill('9788000065120');
+  await expect(page.getByRole('link', { name: 'Otevřít na Knihovny.cz' }))
+    .toHaveAttribute('href', 'https://www.knihovny.cz/Record/nkp.NKC01-003384075');
+  await page.getByRole('button', { name: 'Přidat do databáze knihovny' }).click();
+  await page.reload();
+  expect(await records(page)).toMatchObject([{
+    isbn: '9788000065120', title: 'Dášeňka, čili, Život štěněte', author: 'Karel Čapek, 1890-1938',
+    publisher: 'Albatros,', year: 2021, edition: '10. vydání v Albatrosu', pageCount: 51,
+    description: 'Knížka o malém štěněti.', notes: 'Oprava označení vydání.', category: 'české příběhy',
+    sourceUrl: 'https://www.knihovny.cz/Record/nkp.NKC01-003384075',
+  }]);
+});
+
+test('staff can refresh the bibliographic data for an existing ISBN before saving', async ({ page }) => {
+  await openLibrary(page, [example]);
+  await page.route('https://www.knihovny.cz/api/**', route => route.fulfill({
+    json: { records: [{
+      title: 'Název z katalogu', primaryAuthors: ['První autor', 'Druhý autor'],
+      publicationDates: ['2004'], publishers: ['Nakladatelství'], edition: '2. vydání',
+    }] },
+  }));
+  await admin(page);
+  await page.getByTitle('Upravit záznam').click();
+  await page.getByRole('button', { name: 'Načíst vše z Knihovny.cz' }).click();
+  await expect(page.getByPlaceholder('Babička', { exact: true })).toHaveValue('Název z katalogu');
+  expect(await records(page)).toEqual([example]);
+  await page.getByRole('button', { name: 'Uložit změny' }).click();
+  expect(await records(page)).toMatchObject([{
+    id: example.id, code: example.code, location: example.location, status: example.status,
+    title: 'Název z katalogu', author: 'První autor, Druhý autor', year: 2004, edition: '2. vydání',
+  }]);
 });

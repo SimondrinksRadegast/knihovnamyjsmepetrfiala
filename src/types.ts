@@ -11,7 +11,7 @@ export interface Book {
   noIsbnReason?: string; // Důvod absence ISBN (např. "Vydáno před zavedením ISBN", "Bibliofilie", "Samizdat")
   code: string; // Interní kód knihy
   category: string;
-  year: number;
+  year?: number;
   publisher: string;
   description: string;
   status: BookStatus;

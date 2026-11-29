@@ -4,7 +4,7 @@ import { BookOpen, MapPin, Tag, CheckCircle, Clock, AlertTriangle, QrCode, Arrow
 import { getReliableCoverUrl } from '../services/knihovnyCover';
 import { QRCodeSVG } from 'qrcode.react';
 
-import { nextBookCode, countEditions, sameWork } from '../services/bookRecords';
+import { comparePublicationYears, nextBookCode, countEditions, sameWork } from '../services/bookRecords';
 import { matchesIsbn } from '../services/isbn';
 
 interface BookCatalogProps {
@@ -207,11 +207,11 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
       // Year Era filter
       let matchesYear = true;
       if (selectedYearEra === 'do-1950') {
-        matchesYear = book.year <= 1950;
+        matchesYear = !!book.year && book.year <= 1950;
       } else if (selectedYearEra === '1951-2000') {
-        matchesYear = book.year >= 1951 && book.year <= 2000;
+        matchesYear = !!book.year && book.year >= 1951 && book.year <= 2000;
       } else if (selectedYearEra === 'po-2000') {
-        matchesYear = book.year > 2000;
+        matchesYear = !!book.year && book.year > 2000;
       }
 
       return matchesSearch && matchesTitle && matchesAuthor && matchesCategory && matchesStatus && matchesIsbnFilter && matchesYear;
@@ -225,10 +225,8 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
       sorted.sort((a, b) => b.title.localeCompare(a.title, 'cs'));
     } else if (sortBy === 'author-asc') {
       sorted.sort((a, b) => a.author.localeCompare(b.author, 'cs'));
-    } else if (sortBy === 'year-desc') {
-      sorted.sort((a, b) => b.year - a.year);
-    } else if (sortBy === 'year-asc') {
-      sorted.sort((a, b) => a.year - b.year);
+    } else if (sortBy === 'year-desc' || sortBy === 'year-asc') {
+      sorted.sort((a, b) => comparePublicationYears(a, b, sortBy === 'year-asc'));
     }
 
     return sorted;
@@ -533,7 +531,7 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
                   <div className="mt-auto pt-3 space-y-1 text-xs text-slate-500">
                     <div className="flex items-center gap-1.5 text-slate-500">
                       <Tag size={12} className="text-slate-400 shrink-0" />
-                      <span className="truncate">{book.category} ({book.year})</span>
+                      <span className="truncate">{book.category}{book.year ? ` (${book.year})` : ''}</span>
                     </div>
                     <div className="flex items-center gap-1.5 text-slate-500">
                       <MapPin size={12} className="text-slate-400 shrink-0" />
@@ -742,8 +740,8 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
                       <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">Rok vydání</label>
                       <input
                         type="number"
-                        value={editFormData.year}
-                        onChange={(e) => setEditFormData({ ...editFormData, year: Number(e.target.value) })}
+                        value={editFormData.year || ''}
+                        onChange={(e) => setEditFormData({ ...editFormData, year: e.target.value ? Number(e.target.value) : undefined })}
                         className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
                       />
                     </div>
@@ -949,12 +947,12 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
 
                       <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
                         <p className="text-xs text-slate-600 font-medium">Rok & Nakladatelství</p>
-                        <p className="font-semibold text-slate-800">{activeBook.publisher} ({activeBook.year})</p>
+                        <p className="font-semibold text-slate-800">{[activeBook.publisher, activeBook.year].filter(Boolean).join(', ') || 'Neuvedeno'}</p>
                       </div>
 
                       <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
                         <p className="text-xs text-slate-600 font-medium">Vydání</p>
-                        <p className="font-semibold text-indigo-700">{activeBook.edition || '1. vydání'}</p>
+                        <p className="font-semibold text-indigo-700">{activeBook.edition || 'Neuvedeno'}</p>
                       </div>
 
                       <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
@@ -992,11 +990,11 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
                         </div>
                         <div>
                           <span className="text-[10px] uppercase font-bold text-indigo-900/60 block">Jazyk</span>
-                          <span className="font-semibold text-slate-800">{activeBook.language || 'Čeština'}</span>
+                          <span className="font-semibold text-slate-800">{activeBook.language || 'Neuvedeno'}</span>
                         </div>
                         <div>
                           <span className="text-[10px] uppercase font-bold text-indigo-900/60 block">Vydání</span>
-                          <span className="font-semibold text-slate-800">{activeBook.edition || '1. vydání'}</span>
+                          <span className="font-semibold text-slate-800">{activeBook.edition || 'Neuvedeno'}</span>
                         </div>
                       </div>
 
@@ -1053,7 +1051,7 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
                             >
                               <div className="min-w-0">
                                 <p className="text-xs font-bold text-slate-800 truncate group-hover:text-indigo-700">
-                                  {ed.edition || '1. vydání'} ({ed.year})
+                                  {ed.edition || 'Vydání neuvedeno'}{ed.year ? ` (${ed.year})` : ''}
                                 </p>
                                 <p className="text-[11px] text-slate-500 truncate">
                                   {ed.publisher || 'Nakladatel neuveden'} • {ed.location}
