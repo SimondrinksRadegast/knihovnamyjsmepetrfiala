@@ -3,20 +3,25 @@ import type { Book, UserRole, BookStatus } from '../types';
 import { Plus, Edit2, Trash2, Save, X, Search, QrCode, Sparkles, BookOpen, RefreshCw, ExternalLink, CheckCircle2, Copy, Layers } from 'lucide-react';
 import { fetchNewestCoverResultFromKnihovny, fetchBookDetailsFromKnihovny, getReliableCoverUrl } from '../services/knihovnyCover';
 
+import { nextBookCode, countEditions } from '../services/bookRecords';
+import { matchesIsbn } from '../services/isbn';
+
 const CURRENT_YEAR = new Date().getFullYear();
 
 interface AdminPanelProps {
+  initialIsbn?: string;
   books: Book[];
   userRole: UserRole;
-  onAddBook: (book: Omit<Book, 'id' | 'addedDate'>) => void;
-  onEditBook: (book: Book) => void;
-  onDeleteBook: (bookId: string) => void;
+  onAddBook: (book: Omit<Book, 'id' | 'addedDate'>, copiedFromId?: string) => Book | null;
+  onEditBook: (book: Book) => boolean;
+  onDeleteBook: (ids: string[]) => boolean;
   onSelectBookForQR: (book: Book) => void;
   onResetData?: () => void;
 }
 
 export const AdminPanel: React.FC<AdminPanelProps> = ({
   books,
+  initialIsbn = '',
   userRole,
   onAddBook,
   onEditBook,
@@ -30,18 +35,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [filterStatus, setFilterStatus] = useState<string>('Vše');
   const [filterIsbn, setFilterIsbn] = useState<string>('Vše'); // 'Vše' | 'pouze-s-isbn' | 'bez-isbn'
   const [tableSortBy, setTableSortBy] = useState<string>('default'); // 'default' | 'title-asc' | 'author-asc' | 'year-desc' | 'year-asc'
-  const [isFormOpen, setIsFormOpen] = useState(false);
+  const [isFormOpen, setIsFormOpen] = useState(!!initialIsbn);
   const [editingBookId, setEditingBookId] = useState<string | null>(null);
-  const [isDuplicating, setIsDuplicating] = useState(false);
+  const [copySource, setCopySource] = useState<Book | null>(null);
+  const isDuplicating = !!copySource;
   const [selectedBookIds, setSelectedBookIds] = useState<string[]>([]);
 
   // Form State
   const [title, setTitle] = useState('');
   const [author, setAuthor] = useState('');
-  const [isbn, setIsbn] = useState('');
+  const [isbn, setIsbn] = useState(initialIsbn);
   const [hasNoIsbn, setHasNoIsbn] = useState(false);
   const [noIsbnReason, setNoIsbnReason] = useState('Vydáno před zavedením ISBN');
-  const [code, setCode] = useState('');
+  const [code, setCode] = useState(() => initialIsbn ? nextBookCode(books) : '');
   const [category, setCategory] = useState('Česká klasika');
   const [year, setYear] = useState(CURRENT_YEAR);
   const [publisher, setPublisher] = useState('');
@@ -89,60 +95,34 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setIsFetchingCover(false);
     setIsFetchingKnihovnyAll(false);
     setKnihovnySuccessNote(null);
-    setIsDuplicating(false);
+    setCopySource(null);
     setEditingBookId(null);
     setIsFormOpen(false);
   };
 
   const handleStartDuplicate = (book: Book) => {
-    setIsDuplicating(true);
+    handleStartEdit(book);
+    setCopySource(book);
     setEditingBookId(null);
-    setTitle(book.title);
-    setAuthor(book.author);
-    const bookHasNoIsbn = Boolean(book.hasNoIsbn || !book.isbn || book.isbn.toLowerCase() === 'bez isbn');
-    setHasNoIsbn(bookHasNoIsbn);
-    setNoIsbnReason(book.noIsbnReason || 'Vydáno před zavedením ISBN');
-    setIsbn(bookHasNoIsbn ? 'Bez ISBN' : '');
-    // Generate new unique internal code
-    const baseCode = book.code.replace(/-[A-Z0-9]+$/, '');
-    const rand = Math.floor(100 + Math.random() * 900);
-    setCode(`${baseCode || 'LIB'}-DUP-${rand}`);
-    setCategory(book.category);
-    setYear(CURRENT_YEAR);
-    setPublisher(book.publisher);
-    setDescription(book.description);
+    setCode(nextBookCode(books, 'LIB-DUP'));
     setStatus('Dostupná');
-    setLocation(book.location);
-    setCoverImage(book.coverImage || '');
-    setCoverNote(null);
-    setPageCount(book.pageCount);
-    setLanguage(book.language || 'Čeština');
-    // Pre-suggest next edition
-    const currentEd = book.edition || '1. vydání';
-    const match = currentEd.match(/(\d+)\./);
-    const nextEdNumber = match ? parseInt(match[1], 10) + 1 : 2;
-    setEdition(`${nextEdNumber}. vydání`);
-    setPhysicalDetails(book.physicalDetails || '');
-    setSourceUrl(book.sourceUrl || '');
-    setNotes(`Duplikováno / Odlišné vydání k titulu ${book.title}. Původní kód: ${book.code}`);
-    setJacketAuthorInfo(book.jacketAuthorInfo || '');
-    setKnihovnySuccessNote(`Vytváříte nové vydání / duplikát knihy "${book.title}". Můžete upravit rok, ISBN, vydání a nakladatele.`);
+    setKnihovnySuccessNote('Pro další exemplář ponechte vydání a ISBN. Pro jiné vydání upravte údaje podle knihy.');
     setIsFormOpen(true);
   };
 
   const handleBulkDelete = () => {
     if (!isLeader) return;
-    if (selectedBookIds.length === 0) return;
-    if (confirm(`Opravdu chcete odstranit ${selectedBookIds.length} vybraných knih z fondu?`)) {
-      selectedBookIds.forEach((id) => onDeleteBook(id));
+    if (visibleSelectedIds.length === 0) return;
+    if (confirm(`Opravdu chcete odstranit ${visibleSelectedIds.length} vybraných knih z fondu?`)) {
+      if (!onDeleteBook(visibleSelectedIds)) return;
       setSelectedBookIds([]);
-      setNotificationMsg(`${selectedBookIds.length} knih bylo úspěšně odstraněno.`);
+      setNotificationMsg(`${visibleSelectedIds.length} knih bylo úspěšně odstraněno.`);
       setTimeout(() => setNotificationMsg(null), 5000);
     }
   };
 
   const toggleSelectAll = () => {
-    if (selectedBookIds.length === filteredBooks.length) {
+    if (filteredBooks.every(book => selectedBookIds.includes(book.id))) {
       setSelectedBookIds([]);
     } else {
       setSelectedBookIds(filteredBooks.map((b) => b.id));
@@ -156,7 +136,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   };
 
   const handleStartEdit = (book: Book) => {
-    setIsDuplicating(false);
+    setCopySource(null);
     setEditingBookId(book.id);
     setTitle(book.title);
     setAuthor(book.author);
@@ -174,7 +154,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setCoverImage(book.coverImage || '');
     setCoverNote(null);
     setPageCount(book.pageCount);
-    setLanguage(book.language || 'Čeština');
+    setLanguage(book.language || '');
     setEdition(book.edition || '');
     setPhysicalDetails(book.physicalDetails || '');
     setSourceUrl(book.sourceUrl || '');
@@ -250,12 +230,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const handleStartAdd = () => {
     resetForm();
-    setIsDuplicating(false);
-    setCode(`LIB-AUTO-${Math.floor(100 + Math.random() * 900)}`);
+    setCopySource(null);
+    setCode(nextBookCode(books));
     setIsFormOpen(true);
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const finalIsbn = hasNoIsbn ? 'Bez ISBN' : isbn.trim();
     if (!title || !author || !code) {
@@ -267,102 +247,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       return;
     }
 
-    let finalCoverImage = coverImage;
-    let finalPublisher = publisher;
-    let finalYear = Number(year);
-    let finalCategory = category;
-    let finalDescription = description;
-    let finalPageCount = pageCount;
-    let finalLanguage = language;
-    let finalEdition = edition;
-    let finalPhysicalDetails = physicalDetails;
-    let finalSourceUrl = sourceUrl;
-    let finalNotes = notes;
-    let finalJacketAuthorInfo = jacketAuthorInfo;
-
-    // If adding a new book and some Knihovny.cz fields are empty, auto-fetch from Knihovny.cz
-    if (!editingBookId && (!finalCoverImage || !finalPageCount || !finalSourceUrl || !finalPhysicalDetails)) {
-      try {
-        const details = await fetchBookDetailsFromKnihovny({ title, author, isbn });
-        if (details) {
-          if (!finalCoverImage && details.coverImage) finalCoverImage = details.coverImage;
-          if (!finalPublisher && details.publisher) finalPublisher = details.publisher;
-          if ((!finalYear || finalYear === CURRENT_YEAR) && details.year) finalYear = details.year;
-          if (!finalDescription && details.description) finalDescription = details.description;
-          if (!finalCategory && details.category) finalCategory = details.category;
-          if (!finalPageCount && details.pageCount) finalPageCount = details.pageCount;
-          if (!finalLanguage && details.language) finalLanguage = details.language;
-          if (!finalEdition && details.edition) finalEdition = details.edition;
-          if (!finalPhysicalDetails && details.physicalDetails) finalPhysicalDetails = details.physicalDetails;
-          if (!finalSourceUrl && details.sourceUrl) finalSourceUrl = details.sourceUrl;
-          if (!finalNotes && details.notes) finalNotes = details.notes;
-          if (!finalJacketAuthorInfo && details.jacketAuthorInfo) finalJacketAuthorInfo = details.jacketAuthorInfo;
-        }
-      } catch {
-        // Continue with user provided inputs
-      }
-    }
-
-    if (!finalCoverImage) {
-      finalCoverImage = getReliableCoverUrl({ title, author, isbn, year: finalYear });
-    }
-
+    const fields = {
+      title, author, isbn: finalIsbn, hasNoIsbn, noIsbnReason: hasNoIsbn ? noIsbnReason : undefined,
+      code, category, year, publisher, description, status, location, coverImage,
+      pageCount, language, edition, physicalDetails, sourceUrl, notes, jacketAuthorInfo,
+    };
     if (editingBookId) {
-      const existing = books.find((b) => b.id === editingBookId);
-      if (existing) {
-        onEditBook({
-          ...existing,
-          title,
-          author,
-          isbn: finalIsbn,
-          hasNoIsbn,
-          noIsbnReason: hasNoIsbn ? noIsbnReason : undefined,
-          code,
-          category: finalCategory,
-          year: finalYear,
-          publisher: finalPublisher,
-          description: finalDescription,
-          status,
-          location,
-          coverImage: finalCoverImage,
-          pageCount: finalPageCount,
-          language: finalLanguage,
-          edition: finalEdition,
-          physicalDetails: finalPhysicalDetails,
-          sourceUrl: finalSourceUrl,
-          notes: finalNotes,
-          jacketAuthorInfo: finalJacketAuthorInfo,
-        });
-        setNotificationMsg(`Kniha "${title}" byla úspěšně upravena.`);
-      }
+      const existing = books.find(book => book.id === editingBookId);
+      if (!existing || !onEditBook({ ...existing, ...fields })) return;
+      setNotificationMsg(`Kniha "${title}" byla upravena.`);
     } else {
-      onAddBook({
-        title,
-        author,
-        isbn: finalIsbn,
-        hasNoIsbn,
-        noIsbnReason: hasNoIsbn ? noIsbnReason : undefined,
-        code,
-        category: finalCategory,
-        year: finalYear,
-        publisher: finalPublisher,
-        description: finalDescription,
-        status,
-        location,
-        coverImage: finalCoverImage,
-        pageCount: finalPageCount,
-        language: finalLanguage,
-        edition: finalEdition,
-        physicalDetails: finalPhysicalDetails,
-        sourceUrl: finalSourceUrl,
-        notes: finalNotes,
-        jacketAuthorInfo: finalJacketAuthorInfo,
-      });
-      setNotificationMsg(
-        isDuplicating
-          ? `Nové vydání / duplikát knihy "${title}" (${finalEdition || 'vydání'}) bylo úspěšně vytvořeno.`
-          : `Kniha "${title}" byla přidána do databáze s informacemi z Knihovny.cz.`
-      );
+      if (!onAddBook({ ...fields, coverKeywords: copySource?.coverKeywords }, copySource?.id)) return;
+      setNotificationMsg(`Kniha "${title}" byla přidána do databáze.`);
     }
 
     setTimeout(() => setNotificationMsg(null), 5000);
@@ -382,19 +278,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           b.title.toLowerCase().includes(q) ||
           b.author.toLowerCase().includes(q) ||
           b.code.toLowerCase().includes(q) ||
-          b.isbn.includes(q);
+          matchesIsbn(b.isbn, q);
       }
     }
 
     const matchesStatus = filterStatus === 'Vše' || b.status === filterStatus;
 
-    let matchesIsbn = true;
+    let matchesIsbnFilter = true;
     const isWithoutIsbn = Boolean(b.hasNoIsbn || !b.isbn || b.isbn.toLowerCase() === 'bez isbn');
-    if (filterIsbn === 'pouze-s-isbn') matchesIsbn = !isWithoutIsbn;
-    if (filterIsbn === 'bez-isbn') matchesIsbn = isWithoutIsbn;
+    if (filterIsbn === 'pouze-s-isbn') matchesIsbnFilter = !isWithoutIsbn;
+    if (filterIsbn === 'bez-isbn') matchesIsbnFilter = isWithoutIsbn;
 
-    return matchesSearch && matchesStatus && matchesIsbn;
+    return matchesSearch && matchesStatus && matchesIsbnFilter;
   });
+  const visibleSelectedIds = filteredBooks.filter(book => selectedBookIds.includes(book.id)).map(book => book.id);
 
   if (tableSortBy === 'title-asc') {
     filteredBooks.sort((a, b) => a.title.localeCompare(b.title, 'cs'));
@@ -459,7 +356,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       {/* Add / Edit Form Drawer/Modal */}
       {isFormOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full p-6 space-y-5 border border-slate-100 my-8">
+          <div className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full max-h-[92dvh] overflow-y-auto p-6 space-y-5 border border-slate-100">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h3 className="text-lg font-bold text-slate-900 flex items-center gap-2">
                 {editingBookId ? (
@@ -913,13 +810,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </div>
 
           <div className="flex items-center gap-3">
-            {isLeader && selectedBookIds.length > 0 && (
+            {isLeader && visibleSelectedIds.length > 0 && (
               <button
                 onClick={handleBulkDelete}
                 className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm animate-in fade-in"
               >
                 <Trash2 size={14} />
-                <span>Smazat vybrané ({selectedBookIds.length})</span>
+                <span>Smazat vybrané ({visibleSelectedIds.length})</span>
               </button>
             )}
             <span className="text-xs text-slate-600 font-medium">Celkem záznamů: {filteredBooks.length}</span>
@@ -934,7 +831,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   <th className="py-3 px-3 w-8">
                     <input
                       type="checkbox"
-                      checked={filteredBooks.length > 0 && selectedBookIds.length === filteredBooks.length}
+                      checked={filteredBooks.length > 0 && filteredBooks.every(book => selectedBookIds.includes(book.id))}
                       onChange={toggleSelectAll}
                       className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
                       title="Vybrat vše"
@@ -1001,16 +898,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     <div className="text-slate-600">{book.author}</div>
                     {/* Edition count indicator if other editions exist */}
                     {(() => {
-                      const otherEditionsCount = books.filter(
-                        (b) =>
-                          b.id !== book.id &&
-                          b.title.trim().toLowerCase() === book.title.trim().toLowerCase() &&
-                          b.author.trim().toLowerCase() === book.author.trim().toLowerCase()
-                      ).length;
-                      if (otherEditionsCount > 0) {
+                      const editions = countEditions(book, books);
+                      if (editions > 1) {
                         return (
                           <span className="inline-flex items-center gap-1 mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
-                            <Layers size={10} /> {otherEditionsCount + 1} vydání v evidenci
+                            <Layers size={10} /> {editions} vydání v evidenci
                           </span>
                         );
                       }
@@ -1073,7 +965,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         <button
                           onClick={() => {
                             if (confirm(`Opravdu chcete odstranit knihu "${book.title}" z databáze?`)) {
-                              onDeleteBook(book.id);
+                              onDeleteBook([book.id]);
                             }
                           }}
                           title="Odstranit knihu (Pouze Vedoucí)"

@@ -4,6 +4,9 @@ import { BookOpen, MapPin, Tag, CheckCircle, Clock, AlertTriangle, QrCode, Arrow
 import { getReliableCoverUrl } from '../services/knihovnyCover';
 import { QRCodeSVG } from 'qrcode.react';
 
+import { nextBookCode, countEditions, sameWork } from '../services/bookRecords';
+import { matchesIsbn } from '../services/isbn';
+
 interface BookCatalogProps {
   books: Book[];
   searchQuery: string;
@@ -11,9 +14,9 @@ interface BookCatalogProps {
   onSearchQueryChange?: (query: string) => void;
   onSearchFieldChange?: (field: SearchField) => void;
   userRole: UserRole;
-  onEditBook?: (updatedBook: Book) => void;
-  onAddBook?: (newBookData: Omit<Book, 'id' | 'addedDate'>) => void;
-  onDeleteBook?: (bookId: string) => void;
+  onEditBook?: (updatedBook: Book) => boolean;
+  onAddBook?: (newBookData: Omit<Book, 'id' | 'addedDate'>, copiedFromId?: string) => Book | null;
+  onDeleteBook?: (bookId: string) => boolean;
   onSelectBookForQR?: (book: Book) => void;
   onQuickToggleStatus?: (bookId: string, currentStatus: Book['status']) => void;
 }
@@ -57,14 +60,7 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
   // Find other editions/copies of the active book
   const otherEditionsOfActiveBook = React.useMemo(() => {
     if (!activeBook) return [];
-    const normTitle = activeBook.title.trim().toLowerCase();
-    const normAuthor = activeBook.author.trim().toLowerCase();
-    return books.filter(
-      (b) =>
-        b.id !== activeBook.id &&
-        b.title.trim().toLowerCase() === normTitle &&
-        b.author.trim().toLowerCase() === normAuthor
-    );
+    return books.filter(other => other.id !== activeBook.id && sameWork(activeBook, other));
   }, [books, activeBook]);
 
   const handleStartModalEdit = () => {
@@ -75,24 +71,21 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
     }
   };
 
-  const handleStartDuplicateEdition = () => {
+  const handleStartDuplicateEdition = (newEdition: boolean) => {
     if (activeBook) {
       setIsCreatingNewEdition(true);
-      const baseCode = activeBook.code.replace(/-[A-Z0-9]+$/, '');
-      const rand = Math.floor(100 + Math.random() * 900);
       const currentEd = activeBook.edition || '1. vydání';
       const match = currentEd.match(/(\d+)\./);
       const nextEdNumber = match ? parseInt(match[1], 10) + 1 : 2;
 
       setEditFormData({
         ...activeBook,
-        id: 'temp-' + Date.now(),
-        code: `${baseCode || 'LIB'}-DUP-${rand}`,
-        isbn: activeBook.hasNoIsbn ? 'Bez ISBN' : '',
-        edition: `${nextEdNumber}. vydání`,
-        year: new Date().getFullYear(),
+        code: nextBookCode(books, 'LIB-DUP'),
+        borrowedBy: undefined,
+        isbn: newEdition && !activeBook.hasNoIsbn ? '' : activeBook.isbn,
+        edition: newEdition ? `${nextEdNumber}. vydání` : activeBook.edition,
+        year: newEdition ? new Date().getFullYear() : activeBook.year,
         status: 'Dostupná',
-        notes: `Další vydání k titulu ${activeBook.title}. Původní kód: ${activeBook.code}`,
       });
       setIsEditingInModal(true);
     }
@@ -101,7 +94,7 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
   const handleDeleteActiveBook = () => {
     if (!activeBook || !onDeleteBook) return;
     if (window.confirm(`Opravdu chcete knihu "${activeBook.title}" (kód ${activeBook.code}) trvale smazat z fondu?`)) {
-      onDeleteBook(activeBook.id);
+      if (!onDeleteBook(activeBook.id)) return;
       setActiveBookId(null);
       setIsEditingInModal(false);
       setEditFormData(null);
@@ -120,11 +113,13 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
 
     if (isCreatingNewEdition && onAddBook) {
       const { id: _unusedId, addedDate: _unusedAddedDate, ...newBookPayload } = editFormData;
-      onAddBook(newBookPayload);
-      setNotificationMsg(`Nové vydání knihy "${editFormData.title}" bylo úspěšně vytvořeno!`);
+      const saved = onAddBook(newBookPayload, activeBook?.id);
+      if (!saved) return;
+      setActiveBookId(saved.id);
+      setNotificationMsg(`Exemplář knihy "${editFormData.title}" byl přidán.`);
       setTimeout(() => setNotificationMsg(null), 4000);
     } else if (onEditBook) {
-      onEditBook(editFormData);
+      if (!onEditBook(editFormData)) return;
       setNotificationMsg(`Údaje o knize "${editFormData.title}" byly uloženy.`);
       setTimeout(() => setNotificationMsg(null), 4000);
     }
@@ -176,12 +171,12 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
           matchesSearch = book.author.toLowerCase().includes(q);
         } else if (searchField === 'title_and_author') {
           matchesSearch =
-            book.title.toLowerCase().includes(q) || book.author.toLowerCase().includes(q);
+            q.split(/\s+/).every(word => (book.title + ' ' + book.author).toLowerCase().includes(word));
         } else {
           matchesSearch =
             book.title.toLowerCase().includes(q) ||
             book.author.toLowerCase().includes(q) ||
-            book.isbn.toLowerCase().includes(q) ||
+            matchesIsbn(book.isbn, q) ||
             book.code.toLowerCase().includes(q) ||
             book.description.toLowerCase().includes(q);
         }
@@ -199,19 +194,14 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
       const matchesStatus = selectedStatus === 'Vše' || book.status === selectedStatus;
 
       // ISBN / Edition filter
-      let matchesIsbn = true;
+      let matchesIsbnFilter = true;
       const isWithoutIsbn = Boolean(book.hasNoIsbn || !book.isbn || book.isbn.toLowerCase() === 'bez isbn');
       if (selectedIsbnFilter === 'pouze-s-isbn') {
-        matchesIsbn = !isWithoutIsbn;
+        matchesIsbnFilter = !isWithoutIsbn;
       } else if (selectedIsbnFilter === 'bez-isbn') {
-        matchesIsbn = isWithoutIsbn;
+        matchesIsbnFilter = isWithoutIsbn;
       } else if (selectedIsbnFilter === 'vice-vydani') {
-        const normTitle = book.title.trim().toLowerCase();
-        const normAuthor = book.author.trim().toLowerCase();
-        const editionCount = books.filter(
-          (b) => b.title.trim().toLowerCase() === normTitle && b.author.trim().toLowerCase() === normAuthor
-        ).length;
-        matchesIsbn = editionCount > 1;
+        matchesIsbnFilter = countEditions(book, books) > 1;
       }
 
       // Year Era filter
@@ -224,7 +214,7 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
         matchesYear = book.year > 2000;
       }
 
-      return matchesSearch && matchesTitle && matchesAuthor && matchesCategory && matchesStatus && matchesIsbn && matchesYear;
+      return matchesSearch && matchesTitle && matchesAuthor && matchesCategory && matchesStatus && matchesIsbnFilter && matchesYear;
     });
 
     // Sorting
@@ -551,17 +541,12 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
                     </div>
                     {/* Badge showing if multiple editions exist */}
                     {(() => {
-                      const count = books.filter(
-                        (b) =>
-                          b.id !== book.id &&
-                          b.title.trim().toLowerCase() === book.title.trim().toLowerCase() &&
-                          b.author.trim().toLowerCase() === book.author.trim().toLowerCase()
-                      ).length;
-                      if (count > 0) {
+                      const editions = countEditions(book, books);
+                      if (editions > 1) {
                         return (
                           <div className="pt-1">
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
-                              <Layers size={11} /> {count + 1} vydání v knihovně
+                              <Layers size={11} /> {editions} vydání v knihovně
                             </span>
                           </div>
                         );
@@ -615,7 +600,7 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
               <div className="flex items-center gap-2">
                 {(userRole === 'vedouci' || userRole === 'zamestnanec') && !isEditingInModal && onAddBook && (
                   <button
-                    onClick={handleStartDuplicateEdition}
+                    onClick={() => handleStartDuplicateEdition(true)}
                     className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition"
                     title="Duplikovat záznam a zaevidovat jiné vydání tohoto díla"
                   >
@@ -670,7 +655,7 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
                   }`}>
                     <span className="font-semibold flex items-center gap-1.5">
                       {isCreatingNewEdition ? <Copy size={14} className="text-indigo-600" /> : <Edit3 size={14} className="text-blue-600" />}
-                      <span>{isCreatingNewEdition ? 'Vytvoření nového / odlišného vydání stejné knihy' : 'Ruční úprava informací o knize'}</span>
+                      <span>{isCreatingNewEdition ? 'Přidání exempláře do fondu' : 'Ruční úprava informací o knize'}</span>
                     </span>
                     <span className="text-[11px] font-medium">
                       {isCreatingNewEdition ? 'Bude vytvořen nový samostatný záznam v databázi' : 'Změny se ihned uloží do databáze'}
@@ -1052,7 +1037,7 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
                         <div className="flex items-center justify-between">
                           <h4 className="text-xs font-bold text-slate-800 uppercase tracking-wide flex items-center gap-1.5">
                             <Layers size={14} className="text-indigo-600" />
-                            <span>Další vydání tohoto titulu ve fondu ({otherEditionsOfActiveBook.length}):</span>
+                            <span>Další exempláře tohoto titulu ve fondu ({otherEditionsOfActiveBook.length}):</span>
                           </h4>
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -1087,10 +1072,10 @@ export const BookCatalog: React.FC<BookCatalogProps> = ({
                     <div className="pt-2 flex flex-wrap gap-2">
                       {(userRole === 'vedouci' || userRole === 'zamestnanec') && onAddBook && (
                         <button
-                          onClick={handleStartDuplicateEdition}
+                          onClick={() => handleStartDuplicateEdition(false)}
                           className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 transition shadow-sm"
                         >
-                          <Copy size={15} /> Duplikovat / Nové vydání
+                          <Copy size={15} /> Přidat další exemplář
                         </button>
                       )}
 

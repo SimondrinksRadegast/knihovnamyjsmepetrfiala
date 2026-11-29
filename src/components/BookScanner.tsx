@@ -27,18 +27,20 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
-import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
+import { Html5Qrcode, Html5QrcodeScannerState, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import { fetchBookDetailsFromKnihovny, getReliableCoverUrl } from '../services/knihovnyCover';
 import {
   recognizeIsbnFromImage,
+  preprocessCanvasForOcr,
   extractIsbnFromText,
-  isValidIsbn10,
-  isValidIsbn13,
-  formatIsbn,
   type IsbnRecognitionResult,
 } from '../services/isbnOcr';
 
+import { isValidIsbn, isValidIsbn10, isValidIsbn13, normalizeIsbn, matchesIsbn } from '../services/isbn';
+import { nextBookCode } from '../services/bookRecords';
+
 export interface KnihovnyBookResult {
+  sourceNote?: string;
   title: string;
   author: string;
   publisher: string;
@@ -62,14 +64,20 @@ export interface KnihovnyBookResult {
 
 interface BookScannerProps {
   books: Book[];
-  onUpdateBookStatus: (bookId: string, newStatus: Book['status']) => void;
-  onAddBook?: (newBookData: Omit<Book, 'id' | 'addedDate'>) => void;
+  onUpdateBookStatus?: (bookId: string, newStatus: Book['status']) => boolean;
+  onAddBook?: (newBookData: Omit<Book, 'id' | 'addedDate'>) => Book | null;
+  onManualEntry?: (isbn: string) => void;
 }
 
-export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookStatus, onAddBook }) => {
+export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookStatus, onAddBook, onManualEntry }) => {
   const [scanInput, setScanInput] = useState('');
   const [scanMode, setScanMode] = useState<'all' | 'isbn' | 'ocr-isbn' | 'code' | 'title' | 'author' | 'text' | 'cover' | 'manual-isbn' | 'no-isbn'>('all');
-  const [matchedBooks, setMatchedBooks] = useState<Book[]>([]);
+  const [matchedIds, setMatchedIds] = useState<string[]>([]);
+  const matchedBooks = books.filter(book => matchedIds.includes(book.id));
+  const setMatchedBooks = (matches: Book[]) => setMatchedIds(matches.map(book => book.id));
+  const lookupVersion = useRef(0);
+  const ocrVersion = useRef(0);
+  const [ocrError, setOcrError] = useState('');
   const [lastScannedResult, setLastScannedResult] = useState<string | null>(null);
   const [actionSuccessMessage, setActionSuccessMessage] = useState<string | null>(null);
 
@@ -87,7 +95,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
   const [ocrPreviewImage, setOcrPreviewImage] = useState<string | null>(null);
   const [rawPastedOcrText, setRawPastedOcrText] = useState('');
   const [cameraScanTarget, setCameraScanTarget] = useState<'barcode' | 'ocr-text'>('barcode');
-  const ocrIntervalRef = useRef<number | null>(null);
+  const [frameReady, setFrameReady] = useState(false);
 
   // Cover image / Jacket OCR state
   const [selectedCoverImage, setSelectedCoverImage] = useState<string | null>(null);
@@ -104,7 +112,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
   const [editableKnihovnyBook, setEditableKnihovnyBook] = useState<KnihovnyBookResult | null>(null);
 
   // Manual ISBN input state
-  const [manualIsbnInput, setManualIsbnInput] = useState('');
+  const manualIsbnInput = scanInput;
   const [manualIsbnReason, setManualIsbnReason] = useState<string>('skvrna');
 
   // Manual entry of books completely without ISBN (historic, samizdat, pamphlets)
@@ -118,29 +126,28 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
   const [noIsbnDescription, setNoIsbnDescription] = useState('');
   const [noIsbnPhysicalDetails, setNoIsbnPhysicalDetails] = useState('');
 
-  const searchKnihovnyCz = async (rawIsbn: string) => {
-    const cleanIsbn = rawIsbn.trim().replace(/[- ]/g, '');
-    if (!cleanIsbn) return;
-
+  const searchKnihovnyCz = async (rawIsbn: string, version: number) => {
     setIsSearchingKnihovny(true);
     setKnihovnyError(null);
     setIsEditingNewBook(false);
 
     try {
       const details = await fetchBookDetailsFromKnihovny({ isbn: rawIsbn });
+      if (version !== lookupVersion.current) return;
       if (details && details.title) {
         const cleanAuthorShort = details.author ? details.author.split(' ').pop()?.slice(0, 3).toUpperCase() || 'AUT' : 'KNI';
-        const generatedCode = `LIB-${cleanAuthorShort}-${Math.floor(100 + Math.random() * 900)}`;
+        const generatedCode = nextBookCode(books, `LIB-${cleanAuthorShort}`);
 
         const resultObj: KnihovnyBookResult = {
           title: details.title,
           author: details.author || 'Neznámý autor',
-          publisher: details.publisher || 'Městská knihovna',
-          year: details.year || 2024,
+          publisher: details.publisher,
+          sourceNote: details.sourceNote,
+          year: details.year || 0,
           isbn: details.isbn || rawIsbn,
           code: generatedCode,
           category: details.category || 'Literatura & Beletrie',
-          description: details.description || `Kniha "${details.title}" z národního katalogu Knihovny.cz.`,
+          description: details.description,
           status: 'Dostupná',
           location: 'Regál N1 - Nové akvizice',
           coverImage: details.coverImage,
@@ -159,15 +166,16 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
       } else {
         setKnihovnyResult(null);
         setEditableKnihovnyBook(null);
-        setKnihovnyError('Kniha s tímto ISBN nebyla na Knihovny.cz nalezena.');
+        setKnihovnyError('Údaje o tomto ISBN se nepodařilo načíst.');
       }
     } catch (err) {
-      console.warn('Fetch Knihovny.cz failed, using fallback if applicable:', err);
+      if (version !== lookupVersion.current) return;
+      console.warn('Vyhledávání na Knihovny.cz selhalo:', err);
       setKnihovnyResult(null);
       setEditableKnihovnyBook(null);
       setKnihovnyError('Chyba při vyhledávání na Knihovny.cz.');
     } finally {
-      setIsSearchingKnihovny(false);
+      if (version === lookupVersion.current) setIsSearchingKnihovny(false);
     }
   };
 
@@ -180,8 +188,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
     if (!onAddBook) return;
 
     const authorInitials = noIsbnAuthor.trim().split(' ').pop()?.slice(0, 3).toUpperCase() || 'AUT';
-    const existingCount = books.length + 1;
-    const generatedCode = `LIB-${authorInitials}-${String(existingCount).padStart(3, '0')}`;
+    const generatedCode = nextBookCode(books, `LIB-${authorInitials}`);
 
     const newBookData = {
       title: noIsbnTitle.trim(),
@@ -200,13 +207,15 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
       notes: `Publikace nemá ISBN (${noIsbnReason}). Zaevidováno ručním zápisem.`,
     };
 
-    onAddBook(newBookData);
+    const added = onAddBook(newBookData);
+    if (!added) return;
     setActionSuccessMessage(`Kniha "${noIsbnTitle}" byla úspěšně zaevidována bez ISBN s interním kódem ${generatedCode}!`);
     setLastScannedResult(`Zapsána kniha bez ISBN: ${noIsbnTitle} (${generatedCode})`);
 
     // Reset fields and set search to the newly added title
     setScanInput(noIsbnTitle);
-    handleSearch(noIsbnTitle, 'all');
+    handleSearch(noIsbnTitle, 'no-isbn');
+    setMatchedBooks([added]);
     setNoIsbnTitle('');
     setNoIsbnAuthor('');
     setNoIsbnPublisher('');
@@ -219,7 +228,12 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
     const targetBook = editableKnihovnyBook || knihovnyResult;
     if (!targetBook || !onAddBook) return;
 
-    onAddBook({
+    if (!targetBook.year) {
+      setIsEditingNewBook(true);
+      alert('Doplňte prosím rok vydání podle knihy.');
+      return;
+    }
+    const added = onAddBook({
       title: targetBook.title,
       author: targetBook.author,
       isbn: targetBook.isbn,
@@ -241,12 +255,20 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
       coverKeywords: targetBook.coverKeywords,
     });
 
-    setActionSuccessMessage(`Kniha "${targetBook.title}" byla úspěšně přidána do databáze knihovny se všemi informacemi z Knihovny.cz!`);
+    if (!added) return;
+    setMatchedBooks([added]);
+    setActionSuccessMessage(`Kniha "${targetBook.title}" byla přidána do databáze knihovny.`);
     setIsEditingNewBook(false);
     setTimeout(() => setActionSuccessMessage(null), 5000);
   };
 
   const handleSearch = (query: string, modeOverride?: 'all' | 'isbn' | 'ocr-isbn' | 'code' | 'title' | 'author' | 'text' | 'cover' | 'manual-isbn' | 'no-isbn') => {
+    const version = ++lookupVersion.current;
+    ++ocrVersion.current;
+    setIsOcrProcessing(false);
+    setKnihovnyResult(null);
+    setEditableKnihovnyBook(null);
+    setIsSearchingKnihovny(false);
     const activeMode = modeOverride || scanMode;
     setScanInput(query);
     const cleanQuery = query.trim().toLowerCase();
@@ -259,11 +281,9 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
       return;
     }
 
-    const digitsOnly = query.replace(/[- ]/g, '');
-    if (activeMode === 'isbn' || activeMode === 'ocr-isbn' || activeMode === 'manual-isbn' || /^\d{10}(\d{3})?$/.test(digitsOnly)) {
-      searchKnihovnyCz(query);
+    if (['isbn', 'ocr-isbn', 'manual-isbn', 'all'].includes(activeMode) && isValidIsbn(query)) {
+      void searchKnihovnyCz(query, version);
     } else {
-      setKnihovnyResult(null);
       setKnihovnyError(null);
     }
 
@@ -271,7 +291,11 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
 
     const results = books.filter((book) => {
       if (activeMode === 'isbn' || activeMode === 'ocr-isbn' || activeMode === 'manual-isbn') {
-        return book.isbn.toLowerCase().replace(/[- ]/g, '').includes(cleanQuery.replace(/[- ]/g, ''));
+        return matchesIsbn(book.isbn, cleanQuery);
+      }
+      if (activeMode === 'no-isbn') {
+        return (book.hasNoIsbn || !book.isbn || book.isbn.toLowerCase() === 'bez isbn')
+          && (book.title.toLowerCase().includes(cleanQuery) || book.author.toLowerCase().includes(cleanQuery));
       }
       if (activeMode === 'code') {
         return book.code.toLowerCase().includes(cleanQuery);
@@ -324,7 +348,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
       return (
         book.title.toLowerCase().includes(cleanQuery) ||
         book.author.toLowerCase().includes(cleanQuery) ||
-        book.isbn.toLowerCase().replace(/[- ]/g, '').includes(cleanQuery.replace(/[- ]/g, '')) ||
+        matchesIsbn(book.isbn, cleanQuery) ||
         book.code.toLowerCase().includes(cleanQuery) ||
         book.description.toLowerCase().includes(cleanQuery) ||
         (book.jacketAuthorInfo && book.jacketAuthorInfo.toLowerCase().includes(cleanQuery))
@@ -339,32 +363,33 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
    * Processes an image file (uploaded photo of copyright page/tiráž or back cover) via OCR
    */
   const handleProcessOcrImageFile = async (file: File) => {
+    handleSearch('', 'ocr-isbn');
+    const version = ocrVersion.current;
     setIsOcrProcessing(true);
+    setOcrError('');
+    setOcrTextResult(null);
     setScanMode('ocr-isbn');
     const previewUrl = URL.createObjectURL(file);
     setOcrPreviewImage(previewUrl);
-
     try {
       const result = await recognizeIsbnFromImage(previewUrl);
+      if (version !== ocrVersion.current) return;
       setOcrTextResult(result);
-      if (result.detectedIsbn) {
+      if (result.isValidChecksum && result.detectedIsbn) {
         const found = result.formattedIsbn || result.detectedIsbn;
         handleSearch(found, 'ocr-isbn');
         setLastScannedResult(`OCR rozpoznalo tištěné číslo z fotky: ${found}`);
-      } else {
-        // If whole image didn't yield clean ISBN, extract from whatever text was found
-        const fallback = extractIsbnFromText(result.rawText);
-        setOcrTextResult(fallback);
-        if (fallback.detectedIsbn) {
-          handleSearch(fallback.formattedIsbn || fallback.detectedIsbn, 'ocr-isbn');
-        }
       }
-    } catch (err) {
-      console.warn('OCR error on image file:', err);
+    } catch {
+      if (version === ocrVersion.current) setOcrError('Snímek se nepodařilo přečíst. Zkuste jinou fotografii nebo ruční zápis ISBN.');
     } finally {
-      setIsOcrProcessing(false);
+      if (version === ocrVersion.current) setIsOcrProcessing(false);
     }
   };
+
+  useEffect(() => () => {
+    if (ocrPreviewImage) URL.revokeObjectURL(ocrPreviewImage);
+  }, [ocrPreviewImage]);
 
   /**
    * Captures a single video frame from active camera and runs OCR text recognition on it
@@ -376,13 +401,18 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
       return;
     }
 
+    handleSearch('', 'ocr-isbn');
+    const version = ocrVersion.current;
+    setOcrError('');
+    setOcrTextResult(null);
+    setOcrPreviewImage(null);
     setIsOcrProcessing(true);
     setScanMode('ocr-isbn');
 
     try {
       // Create cropped region in center where ISBN text is aimed
-      const vw = videoElement.videoWidth || 640;
-      const vh = videoElement.videoHeight || 480;
+      const vw = videoElement.videoWidth;
+      const vh = videoElement.videoHeight;
       const cropRect = {
         x: Math.round(vw * 0.1),
         y: Math.round(vh * 0.35),
@@ -390,26 +420,28 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
         height: Math.round(vh * 0.3),
       };
 
-      const result = await recognizeIsbnFromImage(videoElement, cropRect);
+      const frame = preprocessCanvasForOcr(videoElement, cropRect);
+      const result = await recognizeIsbnFromImage(frame);
+      if (version !== ocrVersion.current) return;
       setOcrTextResult(result);
 
-      if (result.detectedIsbn) {
+      if (result.isValidChecksum && result.detectedIsbn) {
         const found = result.formattedIsbn || result.detectedIsbn;
         handleSearch(found, 'ocr-isbn');
         setLastScannedResult(`OCR kamerou přečteno tištěné ISBN: ${found}`);
         setIsScanPaused(true);
         isScanPausedRef.current = true;
       }
-    } catch (err) {
-      console.warn('Capture frame OCR error:', err);
+    } catch {
+      if (version === ocrVersion.current) setOcrError('Snímek se nepodařilo přečíst. Zkuste ruční zápis ISBN.');
     } finally {
-      setIsOcrProcessing(false);
+      if (version === ocrVersion.current) setIsOcrProcessing(false);
     }
   };
 
   const handleQuickReturn = (book: Book) => {
     const nextStatus: Book['status'] = book.status === 'Vypůjčená' ? 'Dostupná' : 'Vypůjčená';
-    onUpdateBookStatus(book.id, nextStatus);
+    if (!onUpdateBookStatus?.(book.id, nextStatus)) return;
     setActionSuccessMessage(
       `Kniha "${book.title}" byla úspěšně změněna na stav: ${nextStatus === 'Dostupná' ? 'Vráceno / Dostupná' : 'Vypůjčená'}`
     );
@@ -419,7 +451,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
   const handleResumeScanning = () => {
     isScanPausedRef.current = false;
     setIsScanPaused(false);
-    if (html5QrcodeRef.current) {
+    if (html5QrcodeRef.current?.getState() === Html5QrcodeScannerState.PAUSED) {
       try {
         html5QrcodeRef.current.resume();
       } catch (err) {
@@ -429,7 +461,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
   };
 
   const handleDecodedCode = (decodedText: string) => {
-    if (isScanPausedRef.current) {
+    if (cameraScanTarget === 'ocr-text' || isScanPausedRef.current) {
       return;
     }
 
@@ -478,17 +510,18 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
     }
   };
 
-  const stopCamera = async () => {
-    if (ocrIntervalRef.current) {
-      clearInterval(ocrIntervalRef.current);
-      ocrIntervalRef.current = null;
-    }
+  const onBarcode = useRef(handleDecodedCode);
+  useEffect(() => { onBarcode.current = handleDecodedCode; });
 
+  const stopCamera = async () => {
+    ++ocrVersion.current;
+    setIsOcrProcessing(false);
+    setFrameReady(false);
     isScanPausedRef.current = false;
     setIsScanPaused(false);
     if (html5QrcodeRef.current) {
       try {
-        if (html5QrcodeRef.current.isScanning) {
+        if (html5QrcodeRef.current.getState() !== Html5QrcodeScannerState.NOT_STARTED) {
           await html5QrcodeRef.current.stop();
         }
         html5QrcodeRef.current.clear();
@@ -539,12 +572,15 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
       html5QrcodeRef.current = html5QrCode;
 
       const qrCodeSuccessCallback = (decodedText: string) => {
-        handleDecodedCode(decodedText);
+        if (html5QrcodeRef.current === html5QrCode) onBarcode.current(decodedText);
       };
 
       const config = {
         fps: 10,
-        qrbox: { width: 250, height: 250 },
+        qrbox: (width: number, height: number) => {
+          const size = Math.min(250, width, height);
+          return { width: size, height: size };
+        },
         aspectRatio: 1.0,
       };
 
@@ -563,6 +599,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
         console.warn('Exact environment camera option failed, trying fallback options:', errExact);
       }
 
+      if (!started && html5QrcodeRef.current !== html5QrCode) return;
       // Strategy 2: Fallback to simple facingMode string "environment"
       if (!started) {
         try {
@@ -578,9 +615,11 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
         }
       }
 
+      if (!started && html5QrcodeRef.current !== html5QrCode) return;
       // Strategy 3: Try finding camera by device label/id (prefer back/rear camera)
       if (!started) {
         const devices = await Html5Qrcode.getCameras();
+        if (html5QrcodeRef.current !== html5QrCode) return;
         if (devices && devices.length > 0) {
           const rearCamera = devices.find(device =>
             /back|rear|environment|zadni|zadní/i.test(device.label)
@@ -599,6 +638,11 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
         }
       }
 
+      if (html5QrcodeRef.current !== html5QrCode) {
+        await html5QrCode.stop();
+        return;
+      }
+
       // Fix inline playback for iOS Safari & Android Chrome by applying video attributes
       const videoElement = document.querySelector('#qr-reader video') as HTMLVideoElement | null;
       if (videoElement) {
@@ -606,6 +650,11 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
         videoElement.setAttribute('webkit-playsinline', 'true');
         videoElement.setAttribute('autoplay', 'true');
         videoElement.muted = true;
+        const ready = () => {
+          if (html5QrcodeRef.current === html5QrCode) setFrameReady(true);
+        };
+        if (videoElement.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) ready();
+        else videoElement.addEventListener('loadeddata', ready, { once: true });
       }
 
       setIsCameraActive(true);
@@ -635,11 +684,12 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
 
   useEffect(() => {
     return () => {
-      if (ocrIntervalRef.current) {
-        clearInterval(ocrIntervalRef.current);
-      }
-      if (html5QrcodeRef.current && html5QrcodeRef.current.isScanning) {
-        html5QrcodeRef.current.stop().catch(() => {});
+      lookupVersion.current = -1;
+      ocrVersion.current = -1;
+      const camera = html5QrcodeRef.current;
+      html5QrcodeRef.current = null;
+      if (camera && camera.getState() !== Html5QrcodeScannerState.NOT_STARTED) {
+        camera.stop().catch(() => {});
       }
     };
   }, []);
@@ -696,10 +746,10 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
               >
                 Vše
               </button>
-              <button
+              {onAddBook && <button
                 onClick={() => {
                   setScanMode('no-isbn');
-                  handleSearch(scanInput, 'text');
+                  handleSearch(scanInput, 'no-isbn');
                 }}
                 className={`px-2.5 py-1 rounded-md font-medium transition flex items-center gap-1 ${
                   scanMode === 'no-isbn' ? 'bg-purple-700 text-white shadow-sm font-bold' : 'text-purple-900 bg-purple-50 hover:bg-purple-100 font-semibold'
@@ -708,7 +758,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
               >
                 <BookOpen size={13} />
                 <span>Zápis knihy bez ISBN</span>
-              </button>
+              </button>}
               <button
                 onClick={() => {
                   setScanMode('manual-isbn');
@@ -725,6 +775,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
               <button
                 onClick={() => {
                   setScanMode('ocr-isbn');
+                  setCameraScanTarget('ocr-text');
                   handleSearch(scanInput, 'ocr-isbn');
                 }}
                 className={`px-2.5 py-1 rounded-md font-medium transition flex items-center gap-1 ${
@@ -814,13 +865,13 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                 scanMode === 'no-isbn'
                   ? 'Vyhledat existující knihu bez ISBN podle názvu či autora...'
                   : scanMode === 'manual-isbn'
-                  ? 'Zadejte číslo ISBN ručně (např. 978-80-7390-348-1)...'
+                  ? 'Zadejte číslo ISBN ručně (např. 978-80-00-06512-0)...'
                   : scanMode === 'ocr-isbn'
-                  ? 'Rozpoznané číslo ISBN bez čárového kódu (např. 978-80-7390-348-1)...'
+                  ? 'Rozpoznané číslo ISBN bez čárového kódu (např. 978-80-00-06512-0)...'
                   : scanMode === 'cover'
                   ? 'Zadejte text z přebalu, jméno autora nebo vizuální prvky obalu...'
                   : scanMode === 'isbn'
-                  ? 'Zadejte nebo naskenujte ISBN (např. 978-80-7390-348-1)...'
+                  ? 'Zadejte nebo naskenujte ISBN (např. 978-80-00-06512-0)...'
                   : scanMode === 'code'
                   ? 'Zadejte nebo naskenujte kód knihy (např. LIB-BOZ-001)...'
                   : scanMode === 'title'
@@ -836,7 +887,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
             {scanInput && (
               <button
                 onClick={() => {
-                  setScanInput('');
+                  handleSearch('');
                   setJacketOcrText('');
                   setSelectedCoverImage(null);
                   setOcrTextResult(null);
@@ -853,7 +904,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
           </div>
 
           {/* Dedicated form for books that have NO ISBN AT ALL (historic prints, samizdat, etc.) */}
-          {scanMode === 'no-isbn' && (
+          {scanMode === 'no-isbn' && onAddBook && (
             <div className="bg-purple-50/80 border border-purple-200 rounded-xl p-4 space-y-4 animate-in fade-in">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-purple-200/80 pb-2.5">
                 <div className="flex items-center gap-2">
@@ -1019,12 +1070,12 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
 
           {/* Manual ISBN Input Panel for stained / damaged books */}
           {scanMode === 'manual-isbn' && (() => {
-            const cleanManual = manualIsbnInput.replace(/[^0-9Xx]/g, '');
+            const cleanManual = normalizeIsbn(manualIsbnInput);
             const is13 = cleanManual.length === 13;
             const is10 = cleanManual.length === 10;
             const valid13 = is13 && isValidIsbn13(cleanManual);
             const valid10 = is10 && isValidIsbn10(cleanManual);
-            const formatted = formatIsbn(cleanManual);
+            const formatted = cleanManual;
             const hasInvalidLength = cleanManual.length > 0 && !is10 && !is13;
             const hasInvalidChecksum = (is13 && !valid13) || (is10 && !valid10);
             const isValid = valid13 || valid10;
@@ -1073,7 +1124,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                 {/* Direct Manual ISBN Input Field */}
                 <div className="space-y-2">
                   <label className="block text-[11px] font-bold text-amber-950 uppercase">
-                    Zadejte číslo ISBN (10 nebo 13 číslic, pomlčky se doplní automaticky):
+                    Zadejte číslo ISBN (10 nebo 13 číslic, lze zadat i s pomlčkami):
                   </label>
                   <div className="flex flex-col sm:flex-row gap-2">
                     <div className="relative flex-1">
@@ -1082,17 +1133,15 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                         value={manualIsbnInput}
                         onChange={(e) => {
                           const val = e.target.value;
-                          setManualIsbnInput(val);
-                          handleApplyManualIsbn(val);
+                          handleSearch(val, 'manual-isbn');
                         }}
-                        placeholder="Např. 978-80-7390-348-1 nebo 80-207-1830-5..."
+                        placeholder="Např. 978-80-00-06512-0 nebo 0-8044-2957-X..."
                         className="w-full text-sm font-mono p-2.5 bg-white border border-amber-300 rounded-lg focus:ring-2 focus:ring-amber-500 focus:outline-none text-slate-900 font-bold"
                       />
                       {manualIsbnInput && (
                         <button
                           onClick={() => {
-                            setManualIsbnInput('');
-                            setScanInput('');
+                            handleSearch('', 'manual-isbn');
                             setMatchedBooks([]);
                             setKnihovnyResult(null);
                           }}
@@ -1106,7 +1155,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                     <button
                       type="button"
                       onClick={() => handleApplyManualIsbn(manualIsbnInput)}
-                      disabled={!manualIsbnInput.trim()}
+                      disabled={!isValid}
                       className="px-4 py-2 bg-amber-600 hover:bg-amber-700 disabled:bg-amber-300 text-white font-bold text-xs rounded-lg transition flex items-center justify-center gap-1.5 shadow-xs"
                     >
                       <Search size={14} />
@@ -1140,7 +1189,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
 
                     <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200 flex flex-wrap items-center justify-between gap-2">
                       <div className="font-mono">
-                        <span className="text-[11px] text-slate-500 block">Formátované zobrazení:</span>
+                        <span className="text-[11px] text-slate-500 block">Číslo bez oddělovačů:</span>
                         <span className="text-sm font-extrabold text-slate-900">{formatted || manualIsbnInput}</span>
                       </div>
                       <div className="font-mono text-slate-500 text-[11px]">
@@ -1150,7 +1199,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
 
                     {hasInvalidChecksum && (
                       <p className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 p-2 rounded-lg">
-                        <strong>Upozornění:</strong> Poslední kontrolní číslice neodpovídá standardu ISBN. Pokud je na knize skvrna nebo poškození, zkontrolujte, zda nedošlo k záměně číslic (např. 0 vs 8, 1 vs 7, 3 vs 8). Knihovny.cz přesto zkusí vyhledat i takto zadané číslo.
+                        <strong>Upozornění:</strong> Poslední kontrolní číslice neodpovídá standardu ISBN. Pokud je na knize skvrna nebo poškození, zkontrolujte, zda nedošlo k záměně číslic (např. 0 vs 8, 1 vs 7, 3 vs 8).
                       </p>
                     )}
 
@@ -1174,43 +1223,16 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                   </ul>
                 </div>
 
-                {/* Quick Samples for manual testing */}
-                <div>
-                  <p className="text-[11px] font-bold text-amber-950 uppercase mb-1.5 flex items-center gap-1">
-                    <Keyboard size={12} className="text-amber-700" /> Rychlé vyzkoušení vzorových ISBN:
-                  </p>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setManualIsbnInput('978-80-7390-348-1');
-                        handleApplyManualIsbn('978-80-7390-348-1');
-                      }}
-                      className="px-2.5 py-1 bg-white hover:bg-amber-100 text-amber-950 border border-amber-300 rounded-lg text-xs font-mono transition shadow-2xs"
-                    >
-                      <span>978-80-7390-348-1 (Babička)</span>
+                <div className="flex flex-wrap gap-2">
+                  {[
+                    ['Babička', '978-80-00-06512-0'], ['R.U.R.', '978-80-257-4100-9'],
+                    ['Malý princ', '978-80-00-04185-8'],
+                  ].map(([title, sample]) => (
+                    <button key={sample} type="button" onClick={() => handleApplyManualIsbn(sample)}
+                      className="px-2.5 py-1 bg-white border border-amber-300 rounded-lg text-xs">
+                      {sample} ({title})
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setManualIsbnInput('978-80-207-1830-2');
-                        handleApplyManualIsbn('978-80-207-1830-2');
-                      }}
-                      className="px-2.5 py-1 bg-white hover:bg-amber-100 text-amber-950 border border-amber-300 rounded-lg text-xs font-mono transition shadow-2xs"
-                    >
-                      <span>978-80-207-1830-2 (R.U.R.)</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setManualIsbnInput('978-80-257-2624-2');
-                        handleApplyManualIsbn('978-80-257-2624-2');
-                      }}
-                      className="px-2.5 py-1 bg-white hover:bg-amber-100 text-amber-950 border border-amber-300 rounded-lg text-xs font-mono transition shadow-2xs"
-                    >
-                      <span>978-80-257-2624-2 (Sto kreseb)</span>
-                    </button>
-                  </div>
+                  ))}
                 </div>
               </div>
             );
@@ -1241,10 +1263,11 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                     <input
                       type="file"
                       accept="image/*"
-                      capture="environment"
+                      disabled={isOcrProcessing}
                       className="hidden"
                       onChange={(e) => {
                         const file = e.target.files?.[0];
+                        e.target.value = '';
                         if (file) {
                           handleProcessOcrImageFile(file);
                         }
@@ -1267,18 +1290,17 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                       setRawPastedOcrText(val);
                       const res = extractIsbnFromText(val);
                       setOcrTextResult(res);
-                      if (res.detectedIsbn) {
-                        handleSearch(res.formattedIsbn || res.detectedIsbn, 'ocr-isbn');
-                      }
+                      setOcrError('');
+                      handleSearch(res.isValidChecksum ? res.formattedIsbn || '' : '', 'ocr-isbn');
                     }}
                     rows={2}
-                    placeholder="Sem vložte nebo naskenujte text (např. 'Vydalo nakladatelství Argo. 1. vydání. ISBN 978-80-7390-348-1')..."
+                    placeholder="Sem vložte nebo naskenujte text (např. 'Vydalo nakladatelství Argo. 1. vydání. ISBN 978-80-00-06512-0')..."
                     className="flex-1 text-xs p-2.5 bg-white border border-cyan-200 rounded-lg focus:ring-2 focus:ring-cyan-500 focus:outline-none text-slate-800"
                   />
                 </div>
               </div>
 
-              {/* OCR Processing indicator */}
+              {ocrError && <p role="alert" className="text-sm text-rose-700">{ocrError}</p>}
               {isOcrProcessing && (
                 <div className="bg-white p-3 rounded-xl border border-cyan-300 flex items-center gap-3 text-cyan-900 text-xs animate-pulse">
                   <RefreshCw size={18} className="animate-spin text-cyan-600" />
@@ -1298,7 +1320,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                     </span>
                     {ocrTextResult.detectedIsbn ? (
                       <span className="text-[11px] font-extrabold px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 flex items-center gap-1">
-                        <Check size={13} /> {ocrTextResult.isbnType} {ocrTextResult.isValidChecksum ? '(Platný kontrolní součet)' : '(Nalezeno v textu)'}
+                        <Check size={13} /> {ocrTextResult.isbnType} {ocrTextResult.isValidChecksum ? '(Platný kontrolní součet)' : '(Chybný kontrolní součet)'}
                       </span>
                     ) : (
                       <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800">
@@ -1319,6 +1341,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                       </div>
 
                       <button
+                        disabled={!ocrTextResult.isValidChecksum}
                         onClick={() => handleSearch(ocrTextResult.formattedIsbn || ocrTextResult.detectedIsbn || '', 'ocr-isbn')}
                         className="px-3.5 py-1.5 bg-cyan-600 hover:bg-cyan-700 text-white rounded-lg text-xs font-bold transition flex items-center gap-1.5 shadow-xs"
                       >
@@ -1349,7 +1372,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                 <button
                   onClick={() => {
                     setScanMode('manual-isbn');
-                    handleSearch(scanInput, 'manual-isbn');
+                    handleSearch(ocrTextResult?.formattedIsbn || scanInput, 'manual-isbn');
                   }}
                   className="px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold transition flex items-center gap-1.5 shadow-xs"
                 >
@@ -1358,6 +1381,13 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                 </button>
               </div>
             </div>
+          )}
+
+          {onManualEntry && ['manual-isbn', 'ocr-isbn', 'isbn'].includes(scanMode) && isValidIsbn(scanInput) && (
+            <button type="button" onClick={() => onManualEntry(scanInput.trim())}
+              className="px-4 py-2 bg-blue-700 text-white rounded-lg text-sm font-semibold">
+              Zapsat knihu s tímto ISBN ručně
+            </button>
           )}
 
           {/* Additional Cover / Jacket OCR Panel when 'cover' mode is selected */}
@@ -1452,13 +1482,13 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
           </div>
 
           {/* Live Camera Viewport */}
-          <div className={`w-full overflow-hidden rounded-xl border border-slate-700 bg-black z-10 mb-4 relative ${isCameraActive ? 'block' : 'hidden'}`}>
+          <div className={`w-full overflow-hidden rounded-xl border border-slate-700 bg-black z-10 mb-4 relative ${isCameraActive || isCameraLoading ? 'block' : 'hidden'}`}>
             <div id="qr-reader" className="w-full"></div>
 
             {/* Target reticle for OCR Text mode */}
             {cameraScanTarget === 'ocr-text' && (
               <div className="absolute inset-0 pointer-events-none flex flex-col items-center justify-center">
-                <div className="w-4/5 h-20 border-2 border-dashed border-cyan-400 bg-cyan-500/10 rounded-xl flex items-center justify-center">
+                <div className="w-4/5 h-[30%] border-2 border-dashed border-cyan-400 bg-cyan-500/10 rounded-xl flex items-center justify-center">
                   <span className="text-[11px] font-mono font-bold text-cyan-200 bg-slate-950/80 px-2 py-0.5 rounded shadow">
                     Zaměřte na řádek: "ISBN 978-..."
                   </span>
@@ -1506,15 +1536,16 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
 
                   {/* Direct fallback trigger for stained / damaged books & books without ISBN */}
                   <div className="pt-2 flex flex-col gap-2 items-center">
-                    <button
+                    {onAddBook && <button
                       onClick={() => {
                         setScanMode('no-isbn');
+                        handleSearch('', 'no-isbn');
                       }}
                       className="text-xs bg-purple-950/80 hover:bg-purple-900 text-purple-200 hover:text-white px-3 py-1.5 rounded-lg border border-purple-700/60 transition flex items-center gap-1.5 mx-auto font-bold"
                     >
                       <BookOpen size={13} />
                       <span>Kniha vůbec nemá ISBN? Zapsat ručně</span>
-                    </button>
+                    </button>}
                 <button
                   onClick={() => {
                     setScanMode('manual-isbn');
@@ -1555,7 +1586,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                 {/* Instant OCR Capture button from active camera */}
                 <button
                   onClick={handleCaptureFrameForOcr}
-                  disabled={isOcrProcessing}
+                  disabled={isOcrProcessing || !frameReady || isScanPaused}
                   className="px-4 py-2.5 bg-cyan-600 hover:bg-cyan-500 active:bg-cyan-700 text-white font-extrabold rounded-xl text-xs transition flex items-center gap-2 shadow-lg shadow-cyan-600/30"
                   title="Vyfotit a přečíst tištěné číslo ISBN z kamery"
                 >
@@ -1627,7 +1658,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
             (() => {
               const isAlreadyInLocalDb = books.some(
                 (b) =>
-                  b.isbn.replace(/[- ]/g, '').toLowerCase() === knihovnyResult.isbn.replace(/[- ]/g, '').toLowerCase() ||
+                  matchesIsbn(b.isbn, knihovnyResult.isbn) ||
                   b.code.toLowerCase() === knihovnyResult.code.toLowerCase()
               );
 
@@ -1655,7 +1686,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-lg font-extrabold text-white">{currentBook.title}</span>
                           <span className="text-[10px] bg-emerald-500 text-slate-950 font-extrabold px-2 py-0.5 rounded-full">
-                            Knihovny.cz Ověřeno
+                            {currentBook.sourceNote}
                           </span>
                           {isAlreadyInLocalDb ? (
                             <span className="text-[10px] bg-blue-400/30 text-blue-200 font-bold px-2 py-0.5 rounded-full border border-blue-400/40">
@@ -1678,7 +1709,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                           <span>ISBN: {currentBook.isbn}</span>
                           <span>Kód: {currentBook.code}</span>
                           {currentBook.publisher && <span>Nakladatel: {currentBook.publisher}</span>}
-                          {currentBook.year && <span>Rok: {currentBook.year}</span>}
+                          {currentBook.year > 0 && <span>Rok: {currentBook.year}</span>}
                           {currentBook.pageCount && <span>Rozsah: {currentBook.pageCount} str.</span>}
                           {currentBook.language && <span>Jazyk: {currentBook.language}</span>}
                           {currentBook.edition && <span>Vydání: {currentBook.edition}</span>}
@@ -1716,7 +1747,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                         </button>
                       )}
 
-                      {!isAlreadyInLocalDb && (
+                      {!isAlreadyInLocalDb && onAddBook && (
                         <button
                           onClick={() => setIsEditingNewBook(!isEditingNewBook)}
                           className="px-3 py-1.5 bg-blue-800/80 hover:bg-blue-700 text-blue-200 rounded-lg text-xs font-medium transition text-center"
@@ -1737,7 +1768,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                   </div>
 
                   {/* Optional Inline Form to edit details before adding */}
-                  {isEditingNewBook && editableKnihovnyBook && (
+                  {onAddBook && isEditingNewBook && editableKnihovnyBook && (
                     <div className="bg-slate-900/90 p-4 rounded-xl border border-blue-500/40 text-slate-200 space-y-3 text-xs">
                       <h4 className="font-bold text-white flex items-center gap-2">
                         <Sparkles size={14} className="text-amber-400" /> Úprava metadat knihy před vložením do databáze
@@ -1792,7 +1823,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                           <label className="block text-[10px] uppercase font-semibold text-slate-400 mb-1">Rok Vydání</label>
                           <input
                             type="number"
-                            value={editableKnihovnyBook.year}
+                            value={editableKnihovnyBook.year || ''}
                             onChange={(e) => setEditableKnihovnyBook({ ...editableKnihovnyBook, year: Number(e.target.value) })}
                             className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white"
                           />
@@ -1966,7 +1997,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                 <div className="shrink-0 flex items-center gap-3 w-full md:w-auto justify-end border-t md:border-t-0 pt-3 md:pt-0 border-slate-200">
                   <QRCodeSVG value={`LIB:${book.code}:${book.isbn}`} size={42} />
 
-                  <button
+                  {onUpdateBookStatus && <button
                     onClick={() => handleQuickReturn(book)}
                     className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 shadow-sm ${
                       book.status === 'Vypůjčená'
@@ -1976,7 +2007,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                   >
                     <BookCheck size={16} />
                     <span>{book.status === 'Vypůjčená' ? 'Provést Vrácení Knihy' : 'Označit jako Vypůjčenou'}</span>
-                  </button>
+                  </button>}
                 </div>
               </div>
             ))}
