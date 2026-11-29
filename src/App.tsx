@@ -174,6 +174,7 @@ export function App() {
         {activeTab === 'rozpoznani' && (
           <BookScanner
             books={books}
+            onOpenAuth={() => setIsAuthOpen(true)}
             onUpdateBookStatus={userRole !== 'verejnost' ? handleUpdateBookStatus : undefined}
             onAddBook={userRole !== 'verejnost' ? handleAddBook : undefined}
             onManualEntry={userRole !== 'verejnost' ? isbn => { setPendingIsbn(isbn); setActiveTab('sprava'); } : undefined}
