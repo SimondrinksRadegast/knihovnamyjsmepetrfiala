@@ -20,3 +20,10 @@ export function countEditions(book: Book, books: Book[]): number {
   });
   return new Set(editions).size;
 }
+
+export function comparePublicationYears(a: Book, b: Book, ascending: boolean): number {
+  // Undated records follow the dated ones in either direction.
+  if (!a.year) return b.year ? 1 : 0;
+  if (!b.year) return -1;
+  return ascending ? a.year - b.year : b.year - a.year;
+}

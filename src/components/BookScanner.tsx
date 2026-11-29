@@ -44,7 +44,7 @@ export interface KnihovnyBookResult {
   title: string;
   author: string;
   publisher: string;
-  year: number;
+  year?: number;
   isbn: string;
   code: string;
   category: string;
@@ -144,10 +144,10 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onOpenAuth, onU
           author: details.author || 'Neznámý autor',
           publisher: details.publisher,
           sourceNote: details.sourceNote,
-          year: details.year || 0,
+          year: details.year,
           isbn: details.isbn || rawIsbn,
           code: generatedCode,
-          category: details.category || 'Literatura & Beletrie',
+          category: details.category || 'Nezařazeno',
           description: details.description,
           status: 'Dostupná',
           location: 'Regál N1 - Nové akvizice',
@@ -167,14 +167,14 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onOpenAuth, onU
       } else {
         setKnihovnyResult(null);
         setEditableKnihovnyBook(null);
-        setKnihovnyError('Údaje o tomto ISBN se nepodařilo načíst.');
+        setKnihovnyError('Knihovny.cz pro tento dotaz nemají záznam.');
       }
     } catch (err) {
       if (version !== lookupVersion.current) return;
       console.warn('Vyhledávání na Knihovny.cz selhalo:', err);
       setKnihovnyResult(null);
       setEditableKnihovnyBook(null);
-      setKnihovnyError('Chyba při vyhledávání na Knihovny.cz.');
+      setKnihovnyError('Údaje o tomto ISBN se nepodařilo načíst.');
     } finally {
       if (version === lookupVersion.current) setIsSearchingKnihovny(false);
     }
@@ -229,10 +229,6 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onOpenAuth, onU
     const targetBook = editableKnihovnyBook || knihovnyResult;
     if (!targetBook || !onAddBook) return;
 
-    if (!targetBook.year) {
-      setIsEditingNewBook(true);
-      return;
-    }
     const added = onAddBook({
       title: targetBook.title,
       author: targetBook.author,
@@ -1224,13 +1220,10 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onOpenAuth, onU
                 </div>
 
                 <div className="flex flex-wrap gap-2">
-                  {[
-                    ['Babička', '978-80-00-06512-0'], ['R.U.R.', '978-80-257-4100-9'],
-                    ['Malý princ', '978-80-00-04185-8'],
-                  ].map(([title, sample]) => (
+                  {['978-80-00-06512-0', '978-80-257-4100-9', '978-80-00-04185-8'].map(sample => (
                     <button key={sample} type="button" onClick={() => handleApplyManualIsbn(sample)}
                       className="px-2.5 py-1 bg-white border border-amber-300 rounded-lg text-xs">
-                      {sample} ({title})
+                      {sample}
                     </button>
                   ))}
                 </div>
@@ -1720,7 +1713,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onOpenAuth, onU
                           <span>ISBN: {currentBook.isbn}</span>
                           <span>Kód: {currentBook.code}</span>
                           {currentBook.publisher && <span>Nakladatel: {currentBook.publisher}</span>}
-                          {currentBook.year > 0 && <span>Rok: {currentBook.year}</span>}
+                          {!!currentBook.year && <span>Rok: {currentBook.year}</span>}
                           {currentBook.pageCount && <span>Rozsah: {currentBook.pageCount} str.</span>}
                           {currentBook.language && <span>Jazyk: {currentBook.language}</span>}
                           {currentBook.edition && <span>Vydání: {currentBook.edition}</span>}
@@ -1758,7 +1751,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onOpenAuth, onU
                       )}
 
                       <a
-                        href={`https://www.knihovny.cz/Search/Results?lookfor=${encodeURIComponent(currentBook.isbn)}&type=ISN`}
+                        href={currentBook.sourceUrl}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="px-4 py-2 bg-blue-600/60 hover:bg-blue-500/80 text-white font-medium rounded-xl text-xs transition flex items-center justify-center gap-1.5 text-center"
@@ -1825,13 +1818,10 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onOpenAuth, onU
                           <input
                             id="scan-publication-year"
                             type="number"
-                            required
-                            autoFocus={!editableKnihovnyBook.year}
                             value={editableKnihovnyBook.year || ''}
-                            onChange={(e) => setEditableKnihovnyBook({ ...editableKnihovnyBook, year: Number(e.target.value) })}
+                            onChange={(e) => setEditableKnihovnyBook({ ...editableKnihovnyBook, year: e.target.value ? Number(e.target.value) : undefined })}
                             className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white"
                           />
-                          {!editableKnihovnyBook.year && <p className="mt-1 text-amber-300">Pro uložení doplňte rok vydání podle knihy.</p>}
                         </div>
                         <div>
                           <label className="block text-[10px] uppercase font-semibold text-slate-400 mb-1">Počet Stran</label>

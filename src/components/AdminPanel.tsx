@@ -1,12 +1,10 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import type { Book, UserRole, BookStatus } from '../types';
 import { Plus, Edit2, Trash2, Save, X, Search, QrCode, Sparkles, BookOpen, RefreshCw, ExternalLink, CheckCircle2, Copy, Layers } from 'lucide-react';
 import { fetchNewestCoverResultFromKnihovny, fetchBookDetailsFromKnihovny, getReliableCoverUrl } from '../services/knihovnyCover';
 
-import { nextBookCode, countEditions } from '../services/bookRecords';
+import { comparePublicationYears, nextBookCode, countEditions } from '../services/bookRecords';
 import { matchesIsbn } from '../services/isbn';
-
-const CURRENT_YEAR = new Date().getFullYear();
 
 interface AdminPanelProps {
   initialIsbn?: string;
@@ -48,8 +46,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [hasNoIsbn, setHasNoIsbn] = useState(false);
   const [noIsbnReason, setNoIsbnReason] = useState('Vydáno před zavedením ISBN');
   const [code, setCode] = useState(() => initialIsbn ? nextBookCode(books) : '');
-  const [category, setCategory] = useState('Česká klasika');
-  const [year, setYear] = useState(CURRENT_YEAR);
+  const [category, setCategory] = useState('Nezařazeno');
+  const [year, setYear] = useState<number | undefined>();
   const [publisher, setPublisher] = useState('');
   const [description, setDescription] = useState('');
   const [status, setStatus] = useState<BookStatus>('Dostupná');
@@ -60,25 +58,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   // Knihovny.cz extended attributes state
   const [pageCount, setPageCount] = useState<number | undefined>(undefined);
-  const [language, setLanguage] = useState('Čeština');
+  const [language, setLanguage] = useState('');
   const [edition, setEdition] = useState('');
   const [physicalDetails, setPhysicalDetails] = useState('');
   const [sourceUrl, setSourceUrl] = useState('');
   const [notes, setNotes] = useState('');
   const [jacketAuthorInfo, setJacketAuthorInfo] = useState('');
+  const lookupVersion = useRef(0);
   const [isFetchingKnihovnyAll, setIsFetchingKnihovnyAll] = useState(false);
   const [knihovnySuccessNote, setKnihovnySuccessNote] = useState<string | null>(null);
   const [notificationMsg, setNotificationMsg] = useState<string | null>(null);
 
   const resetForm = () => {
+    ++lookupVersion.current;
     setTitle('');
     setAuthor('');
     setIsbn('');
     setHasNoIsbn(false);
     setNoIsbnReason('Vydáno před zavedením ISBN');
     setCode('');
-    setCategory('Česká klasika');
-    setYear(CURRENT_YEAR);
+    setCategory('Nezařazeno');
+    setYear(undefined);
     setPublisher('');
     setDescription('');
     setStatus('Dostupná');
@@ -86,7 +86,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setCoverImage('');
     setCoverNote(null);
     setPageCount(undefined);
-    setLanguage('Čeština');
+    setLanguage('');
     setEdition('');
     setPhysicalDetails('');
     setSourceUrl('');
@@ -170,13 +170,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       return;
     }
 
+    const version = ++lookupVersion.current;
     setIsFetchingKnihovnyAll(true);
     setKnihovnySuccessNote(null);
     try {
       const details = await fetchBookDetailsFromKnihovny({ title, author, isbn });
+      if (version !== lookupVersion.current) return;
       if (details) {
-        if (details.title && (!title || title === 'Nová kniha')) setTitle(details.title);
-        if (details.author && (!author || author === 'Neznámý autor')) setAuthor(details.author);
+        setTitle(details.title);
+        setAuthor(details.author || author || 'Neznámý autor');
         if (details.isbn && !isbn) setIsbn(details.isbn);
         if (details.publisher) setPublisher(details.publisher);
         if (details.year) setYear(details.year);
@@ -196,9 +198,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         alert('Pro zadané údaje nebyly na Knihovny.cz nalezeny žádné podrobnosti.');
       }
     } catch {
-      alert('Nepodařilo se připojit k databázi Knihovny.cz.');
+      if (version === lookupVersion.current) alert('Nepodařilo se připojit k databázi Knihovny.cz.');
     } finally {
-      setIsFetchingKnihovnyAll(false);
+      if (version === lookupVersion.current) setIsFetchingKnihovnyAll(false);
     }
   };
 
@@ -297,10 +299,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     filteredBooks.sort((a, b) => a.title.localeCompare(b.title, 'cs'));
   } else if (tableSortBy === 'author-asc') {
     filteredBooks.sort((a, b) => a.author.localeCompare(b.author, 'cs'));
-  } else if (tableSortBy === 'year-desc') {
-    filteredBooks.sort((a, b) => b.year - a.year);
-  } else if (tableSortBy === 'year-asc') {
-    filteredBooks.sort((a, b) => a.year - b.year);
+  } else if (tableSortBy === 'year-desc' || tableSortBy === 'year-asc') {
+    filteredBooks.sort((a, b) => comparePublicationYears(a, b, tableSortBy === 'year-asc'));
   }
 
   return (
@@ -379,7 +379,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleSubmit} className="space-y-4">
+            <form onSubmit={handleSubmit} className="space-y-4" onChange={() => {
+              if (isFetchingKnihovnyAll) {
+                ++lookupVersion.current;
+                setIsFetchingKnihovnyAll(false);
+              }
+            }}>
               {/* Knihovny.cz auto fetch banner */}
               <div className="bg-gradient-to-r from-blue-50 to-indigo-50 p-3.5 rounded-xl border border-blue-200/80 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
                 <div className="text-xs">
@@ -387,7 +392,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     <Sparkles size={14} className="text-blue-600" /> Automatické doplnění z Knihovny.cz
                   </span>
                   <p className="text-slate-600 mt-0.5">
-                    Zadejte ISBN nebo název a jedním kliknutím načtěte veškeré údaje, popis i přebal z národní databáze.
+                    Zadejte ISBN nebo název knihy. Načtené údaje můžete před uložením zkontrolovat.
                   </p>
                 </div>
                 <button
@@ -597,8 +602,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   <label className="block text-xs font-semibold text-slate-700 uppercase mb-1">Rok vydání</label>
                   <input
                     type="number"
-                    value={year}
-                    onChange={(e) => setYear(Number(e.target.value))}
+                    value={year || ''}
+                    onChange={(e) => setYear(e.target.value ? Number(e.target.value) : undefined)}
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                 </div>
@@ -911,8 +916,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </td>
 
                   <td className="py-3 px-4 whitespace-nowrap">
-                    <div className="font-semibold text-slate-800">{book.edition || '1. vydání'}</div>
-                    <div className="text-[11px] text-slate-500">{book.publisher ? `${book.publisher}, ` : ''}{book.year}</div>
+                    <div className="font-semibold text-slate-800">{book.edition || 'Vydání neuvedeno'}</div>
+                    <div className="text-[11px] text-slate-500">{[book.publisher, book.year].filter(Boolean).join(', ') || 'Neuvedeno'}</div>
                   </td>
 
                   <td className="py-3 px-4 whitespace-nowrap">{book.category}</td>
