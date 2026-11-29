@@ -64,12 +64,13 @@ export interface KnihovnyBookResult {
 
 interface BookScannerProps {
   books: Book[];
+  onOpenAuth: () => void;
   onUpdateBookStatus?: (bookId: string, newStatus: Book['status']) => boolean;
   onAddBook?: (newBookData: Omit<Book, 'id' | 'addedDate'>) => Book | null;
   onManualEntry?: (isbn: string) => void;
 }
 
-export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookStatus, onAddBook, onManualEntry }) => {
+export const BookScanner: React.FC<BookScannerProps> = ({ books, onOpenAuth, onUpdateBookStatus, onAddBook, onManualEntry }) => {
   const [scanInput, setScanInput] = useState('');
   const [scanMode, setScanMode] = useState<'all' | 'isbn' | 'ocr-isbn' | 'code' | 'title' | 'author' | 'text' | 'cover' | 'manual-isbn' | 'no-isbn'>('all');
   const [matchedIds, setMatchedIds] = useState<string[]>([]);
@@ -230,7 +231,6 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
 
     if (!targetBook.year) {
       setIsEditingNewBook(true);
-      alert('Doplňte prosím rok vydání podle knihy.');
       return;
     }
     const added = onAddBook({
@@ -1667,7 +1667,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
               return (
                 <div className="space-y-4">
                   <div className="p-4 bg-white/10 rounded-xl border border-white/10 flex flex-col md:flex-row items-start justify-between gap-4">
-                    <div className="flex gap-4">
+                    <div className="flex min-w-0 max-w-full gap-4">
                       {currentBook.coverImage && (
                         <img
                           src={currentBook.coverImage}
@@ -1682,9 +1682,9 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                           }}
                         />
                       )}
-                      <div className="space-y-1">
+                      <div className="min-w-0 space-y-1 break-words">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-lg font-extrabold text-white">{currentBook.title}</span>
+                          <span className="min-w-0 text-lg font-extrabold text-white">{currentBook.title}</span>
                           <span className="text-[10px] bg-emerald-500 text-slate-950 font-extrabold px-2 py-0.5 rounded-full">
                             {currentBook.sourceNote}
                           </span>
@@ -1698,6 +1698,17 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                             </span>
                           )}
                         </div>
+
+                        {!isAlreadyInLocalDb && (
+                          <button
+                            type="button"
+                            onClick={onAddBook ? handleAddKnihovnyBookToDb : onOpenAuth}
+                            className="my-2 px-4 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold rounded-xl text-xs transition flex items-center gap-2 shadow-lg"
+                          >
+                            <Plus size={18} />
+                            {onAddBook ? 'Přidat do databáze knihovny' : 'Přihlásit se pro přidání knihy'}
+                          </button>
+                        )}
 
                         {currentBook.author && (
                           <p className="text-sm font-medium text-blue-200">
@@ -1739,16 +1750,6 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                     <div className="shrink-0 flex flex-col gap-2 w-full md:w-auto">
                       {!isAlreadyInLocalDb && onAddBook && (
                         <button
-                          onClick={handleAddKnihovnyBookToDb}
-                          className="px-4 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold rounded-xl text-xs transition flex items-center justify-center gap-2 shadow-lg"
-                        >
-                          <Plus size={18} />
-                          <span>Přidat do databáze knihovny</span>
-                        </button>
-                      )}
-
-                      {!isAlreadyInLocalDb && onAddBook && (
-                        <button
                           onClick={() => setIsEditingNewBook(!isEditingNewBook)}
                           className="px-3 py-1.5 bg-blue-800/80 hover:bg-blue-700 text-blue-200 rounded-lg text-xs font-medium transition text-center"
                         >
@@ -1768,7 +1769,7 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                   </div>
 
                   {/* Optional Inline Form to edit details before adding */}
-                  {onAddBook && isEditingNewBook && editableKnihovnyBook && (
+                  {!isAlreadyInLocalDb && onAddBook && isEditingNewBook && editableKnihovnyBook && (
                     <div className="bg-slate-900/90 p-4 rounded-xl border border-blue-500/40 text-slate-200 space-y-3 text-xs">
                       <h4 className="font-bold text-white flex items-center gap-2">
                         <Sparkles size={14} className="text-amber-400" /> Úprava metadat knihy před vložením do databáze
@@ -1820,13 +1821,17 @@ export const BookScanner: React.FC<BookScannerProps> = ({ books, onUpdateBookSta
                           />
                         </div>
                         <div>
-                          <label className="block text-[10px] uppercase font-semibold text-slate-400 mb-1">Rok Vydání</label>
+                          <label htmlFor="scan-publication-year" className="block text-[10px] uppercase font-semibold text-slate-400 mb-1">Rok vydání</label>
                           <input
+                            id="scan-publication-year"
                             type="number"
+                            required
+                            autoFocus={!editableKnihovnyBook.year}
                             value={editableKnihovnyBook.year || ''}
                             onChange={(e) => setEditableKnihovnyBook({ ...editableKnihovnyBook, year: Number(e.target.value) })}
                             className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white"
                           />
+                          {!editableKnihovnyBook.year && <p className="mt-1 text-amber-300">Pro uložení doplňte rok vydání podle knihy.</p>}
                         </div>
                         <div>
                           <label className="block text-[10px] uppercase font-semibold text-slate-400 mb-1">Počet Stran</label>

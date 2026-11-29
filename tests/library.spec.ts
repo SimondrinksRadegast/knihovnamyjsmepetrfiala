@@ -226,3 +226,36 @@ test('save errors keep the edited form and original record', async ({ page }) =>
   await expect(title).toHaveValue('Rozpracovaná změna');
   expect(await records(page)).toEqual([example]);
 });
+
+test('a reader can sign in from a missing book card and add the scanned book once', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openLibrary(page);
+  await page.getByTitle('Odhlásit se').click();
+  await scanner(page);
+  await page.route('https://www.knihovny.cz/api/**', route => route.fulfill({
+    json: { records: [{ title: example.title, authors: { primary: { [example.author]: [] } } }] },
+  }));
+  await page.getByRole('button', { name: 'ISBN z textu (OCR)' }).click();
+  await page.getByPlaceholder('Sem vložte nebo naskenujte text (např.').fill('ISBN ' + isbn);
+  await expect(page.getByText('Chybí v databázi – Navrženo k přidání')).toBeVisible();
+
+  const signIn = page.getByRole('button', { name: 'Přihlásit se pro přidání knihy' });
+  await expect(signIn).toBeVisible();
+  await signIn.click();
+  const login = page.locator('form').filter({ has: page.getByPlaceholder('knihovnik@knihovna.cz') });
+  await login.getByPlaceholder('knihovnik@knihovna.cz').fill('knihovnik@example.com');
+  await login.locator('input[type=password]').fill('test');
+  await login.getByRole('button', { name: 'Zaměstnanec' }).click();
+  await login.getByRole('button', { name: 'Přihlásit se', exact: true }).click();
+  expect(await records(page)).toEqual([]);
+
+  const add = page.getByRole('button', { name: 'Přidat do databáze knihovny' });
+  await add.click();
+  await page.getByRole('spinbutton', { name: 'Rok vydání' }).fill('1998');
+  await page.getByRole('button', { name: 'Uložit a Přidat do databáze' }).click();
+  await expect(page.getByText('Již je v místní databázi')).toBeVisible();
+  await expect(add).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Detail knihy' })).toHaveCount(1);
+  expect(await records(page)).toMatchObject([{ title: example.title, isbn: '9780306406157', year: 1998 }]);
+});
